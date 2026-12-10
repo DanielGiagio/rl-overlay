@@ -6,7 +6,6 @@ mod widgets;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -58,6 +57,14 @@ impl MenuTab {
 fn main() -> eframe::Result {
     let target = parse_target_arg();
     let is_mock = target == TargetSpec::Mock;
+    let _single_instance = if is_mock {
+        None
+    } else {
+        match rl_win32::acquire_single_instance() {
+            Some(guard) => Some(guard),
+            None => return Ok(()),
+        }
+    };
     let known_documents = rl_win32::documents_dir();
     let local_utc_offset_secs = rl_win32::local_utc_offset_secs();
     let settings_path = AppSettings::default_path();
@@ -138,11 +145,10 @@ fn main() -> eframe::Result {
             if !is_mock {
                 let stats_tx = tx.clone();
                 let stats_ctx = cc.egui_ctx.clone();
-                let primary_id =
-                    rl_psynet::client::discover_primary_player_id(known_documents.as_deref());
+                let stats_docs = known_documents.clone();
                 runtime.spawn(rl_stats::run_stats_listener(
                     stats_port,
-                    primary_id,
+                    move || rl_psynet::client::discover_primary_player_id(stats_docs.as_deref()),
                     move |event| {
                         let _ = stats_tx.send(AppEvent::Stats(event));
                         stats_ctx.request_repaint();
@@ -194,13 +200,23 @@ fn parse_target_arg() -> TargetSpec {
 }
 
 fn open_https_url(url: &str) {
-    if url.starts_with("https://") {
-        let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    let _ = rl_win32::open_epic_https_url(url);
+}
+
+fn is_safe_local_dir(dir: &Path) -> bool {
+    if !dir.is_absolute() {
+        return false;
     }
+    let raw = dir.to_string_lossy();
+    // Reject UNC / device paths (`\\server\share`, `\\?\...`) so opening or creating
+    // a custom scrim folder cannot trigger outbound SMB auth or device access.
+    !raw.starts_with(r"\\") && !raw.starts_with("//")
 }
 
 fn open_folder_in_explorer(dir: &Path) {
-    let _ = Command::new("explorer.exe").arg(dir).spawn();
+    if is_safe_local_dir(dir) {
+        let _ = rl_win32::open_directory(dir);
+    }
 }
 
 fn format_map_name(raw: &str) -> String {
@@ -408,7 +424,9 @@ impl OverlayApp {
     }
 
     fn open_scrims_folder(&self) {
-        if let Some(dir) = resolve_scrim_base_dir(&self.folders, &self.scrim) {
+        if let Some(dir) = resolve_scrim_base_dir(&self.folders, &self.scrim)
+            && is_safe_local_dir(&dir)
+        {
             let _ = std::fs::create_dir_all(&dir);
             open_folder_in_explorer(&dir);
         }
@@ -625,6 +643,30 @@ impl OverlayApp {
         }
     }
 
+    fn record_local_session_result(&mut self, active: &ActiveMatch, won: bool) {
+        if active.is_replay_playback() || active.guid.is_empty() {
+            return;
+        }
+        let Some(pid) = active.playlist_id else {
+            return;
+        };
+        if classify_playlist(pid) == PlaylistCategory::Offline {
+            return;
+        }
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        self.session_tracker.record(SessionMatchResult {
+            match_guid: active.guid.clone(),
+            playlist_id: pid,
+            timestamp: ts,
+            won,
+            mmr: None,
+            prev_mmr: None,
+        });
+    }
+
     fn handle_stats_event(&mut self, event: StatsEvent) {
         match event {
             StatsEvent::Connected => {
@@ -633,6 +675,9 @@ impl OverlayApp {
             StatsEvent::Disconnected => {
                 self.stats_connected = false;
                 if let Some(active) = self.active_match.take() {
+                    if active.saw_live_gameplay {
+                        self.record_local_session_result(&active, false);
+                    }
                     self.try_queue_match(active, SaveTriggerReason::GameClosedMidMatch);
                 }
                 let _ = self.psynet_tx.send(PsynetCommand::NotifyGameExited);
@@ -693,7 +738,7 @@ impl OverlayApp {
                 if !match_guid.is_empty() {
                     active.guid = match_guid;
                 }
-                if winner_team == -1 && self.save_filter.skip_no_contest {
+                if winner_team == -1 && active.score == (0, 0) && self.save_filter.skip_no_contest {
                     self.show_toast(
                         "NO-CONTEST SKIPPED",
                         "Cancelled match was not queued.",
@@ -703,24 +748,21 @@ impl OverlayApp {
                 }
                 // Update Session W/L live from the local Stats API (zero PsyNet login needed,
                 // so Quiet On Exit mode still gets real-time W/L updates across all online modes!).
-                if let Some(pid) = active.playlist_id
-                    && classify_playlist(pid) != PlaylistCategory::Offline
+                let local_won = if (winner_team == 0 || winner_team == 1)
                     && let Some(my_team) = active.my_team
-                    && (winner_team == 0 || winner_team == 1)
-                    && !active.guid.is_empty()
                 {
-                    let ts = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0);
-                    self.session_tracker.record(SessionMatchResult {
-                        match_guid: active.guid.clone(),
-                        playlist_id: pid,
-                        timestamp: ts,
-                        won: winner_team == my_team,
-                        mmr: None,
-                        prev_mmr: None,
-                    });
+                    Some(winner_team == my_team)
+                } else if winner_team == -1
+                    && active.my_team.is_some()
+                    && active.score.0 != active.score.1
+                {
+                    let (mine, opp) = active.display_score();
+                    Some(mine > opp)
+                } else {
+                    None
+                };
+                if let Some(won) = local_won {
+                    self.record_local_session_result(&active, won);
                 }
                 self.try_queue_match(active, SaveTriggerReason::MatchEnded);
             }
@@ -728,6 +770,12 @@ impl OverlayApp {
                 if let Some(mut active) = self.active_match.take() {
                     if !match_guid.is_empty() {
                         active.guid = match_guid;
+                    }
+                    // Forfeit + immediate leave or abandon fires MatchDestroyed without MatchEnded.
+                    // Record a loss immediately; if PsyNet later syncs a different authoritative
+                    // outcome for this match_guid, SessionTracker overwrites it cleanly.
+                    if active.saw_live_gameplay {
+                        self.record_local_session_result(&active, false);
                     }
                     self.try_queue_match(active, SaveTriggerReason::LeftEarly);
                 }
@@ -1576,7 +1624,7 @@ impl OverlayApp {
             } else {
                 theme::muted_caption(
                     ui,
-                    "Syncs automatically after Rocket League closes (zero in-game reconnect popups). Live W-L still updates after each ranked match.",
+                    "Syncs automatically after Rocket League closes (zero in-game reconnect popups). Live W-L still updates after each match.",
                 );
             }
 

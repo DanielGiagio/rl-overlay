@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -32,6 +33,8 @@ const REMOTE_BUILD_PIN_URL: &str = "https://raw.githubusercontent.com/dank/rlapi
 const REMOTE_PIN_TIMEOUT: Duration = Duration::from_secs(8);
 const WS_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_LOG_CANDIDATES_TO_SCAN: usize = 6;
+const MAX_LOG_READ_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_REMOTE_PIN_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameBuildInfo {
@@ -273,10 +276,35 @@ fn build_cache_path() -> PathBuf {
 fn load_cached_build(path: &Path) -> Option<GameBuildInfo> {
     let text = fs::read_to_string(path).ok()?;
     let info: GameBuildInfo = serde_json::from_str(&text).ok()?;
-    if info.game_version.is_empty() || info.feature_set.is_empty() {
-        return None;
-    }
-    Some(info)
+    is_valid_build_info(&info).then_some(info)
+}
+
+fn is_valid_build_info(info: &GameBuildInfo) -> bool {
+    let ver_ok = !info.game_version.is_empty()
+        && info.game_version.len() <= 32
+        && info.game_version.contains('.')
+        && info
+            .game_version
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.');
+    let fs_ok = !info.feature_set.is_empty()
+        && info.feature_set.len() <= 80
+        && info
+            .feature_set
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    let secret_ok = match info.build_secret.as_deref() {
+        None => true,
+        Some(s) => s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()),
+    };
+    ver_ok && fs_ok && secret_ok
+}
+
+fn read_log_bounded(path: &Path) -> Option<Vec<u8>> {
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_LOG_READ_BYTES).read_to_end(&mut buf).ok()?;
+    Some(buf)
 }
 
 fn save_cached_build(path: &Path, info: &GameBuildInfo) {
@@ -326,7 +354,7 @@ fn discover_launch_log_files(known_documents: Option<&Path>) -> Vec<PathBuf> {
 }
 
 fn read_build_from_log_file(path: &Path) -> Option<GameBuildInfo> {
-    let bytes = fs::read(path).ok()?;
+    let bytes = read_log_bounded(path)?;
     let text = decode_log_bytes(&bytes);
     GameBuildInfo::try_parse_launch_log(&text)
 }
@@ -337,7 +365,7 @@ fn read_build_from_log_file(path: &Path) -> Option<GameBuildInfo> {
 pub fn discover_primary_player_id(known_documents: Option<&Path>) -> Option<String> {
     let log_files = discover_launch_log_files(known_documents);
     for path in log_files.iter().take(MAX_LOG_CANDIDATES_TO_SCAN) {
-        let Ok(bytes) = fs::read(path) else {
+        let Some(bytes) = read_log_bounded(path) else {
             continue;
         };
         let text = decode_log_bytes(&bytes);
@@ -459,8 +487,20 @@ async fn fetch_remote_build_pin(http: &reqwest::Client) -> Option<DiscoveredBuil
     if !resp.status().is_success() {
         return None;
     }
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_REMOTE_PIN_BYTES as u64)
+    {
+        return None;
+    }
     let body = timeout(REMOTE_PIN_TIMEOUT, resp.text()).await.ok()?.ok()?;
+    if body.len() > MAX_REMOTE_PIN_BYTES {
+        return None;
+    }
     let info = parse_rlapi_psynet_go(&body)?;
+    if !is_valid_build_info(&info) {
+        return None;
+    }
     Some(DiscoveredBuild {
         info,
         source: BuildSource::RemotePin,
@@ -745,8 +785,9 @@ async fn post_auth(
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
+        let snippet: String = text.chars().take(240).collect();
         return Err(PsynetError::Other(format!(
-            "PsyNet auth HTTP {status}: {text}"
+            "PsyNet auth HTTP {status}: {snippet}"
         )));
     }
 
@@ -775,11 +816,36 @@ async fn post_auth(
         .map_err(|e| PsynetError::Other(format!("invalid AuthPlayer Result: {e}")))
 }
 
+fn is_valid_psynet_ws_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("wss://") else {
+        return false;
+    };
+    if rest.is_empty()
+        || url.len() > 2048
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    host == "psynet.gg" || host.ends_with(".psynet.gg")
+}
+
 async fn query_match_history_ws(
     build: &GameBuildInfo,
     auth: &AuthPlayerResponse,
     local_player_id: &str,
 ) -> Result<Vec<MatchEntry>, String> {
+    if !is_valid_psynet_ws_url(&auth.per_con_url_v2) {
+        return Err("refused non-TLS or non-PsyNet PerCon WebSocket URL".to_string());
+    }
     let mut request = auth
         .per_con_url_v2
         .as_str()
@@ -1036,11 +1102,38 @@ const (
     fn parses_primary_player_id_from_launch_log() {
         let sample = "\
 [0015.95] AuthPsyNetVerbose: Primary player ID? 'Unknown|0|0'
-[0018.37] AuthPsyNetCritical: Primary player ID? 'Steam|76561198196378737|0' Logging In PlayerID '76561198196378737'
+[0018.37] AuthPsyNetCritical: Primary player ID? 'Steam|76561198000000001|0' Logging In PlayerID '76561198000000001'
 ";
         assert_eq!(
             parse_primary_player_id(sample).as_deref(),
-            Some("Steam|76561198196378737|0")
+            Some("Steam|76561198000000001|0")
         );
+    }
+
+    #[test]
+    fn validates_psynet_ws_urls_and_build_pins() {
+        assert!(is_valid_psynet_ws_url(
+            "wss://ws-us-east.rlpp.psynet.gg/ws/PerCon"
+        ));
+        assert!(!is_valid_psynet_ws_url(
+            "ws://ws-us-east.rlpp.psynet.gg/ws/PerCon"
+        ));
+        assert!(!is_valid_psynet_ws_url("wss://evil.example/ws"));
+        assert!(!is_valid_psynet_ws_url("wss://psynet.gg@evil.example/ws"));
+
+        let good = GameBuildInfo::default();
+        assert!(is_valid_build_info(&good));
+
+        let bad_secret = GameBuildInfo {
+            build_secret: Some("not-hex!".into()),
+            ..GameBuildInfo::default()
+        };
+        assert!(!is_valid_build_info(&bad_secret));
+
+        let bad_version = GameBuildInfo {
+            game_version: "261031\r\nX-Evil: 1".into(),
+            ..GameBuildInfo::default()
+        };
+        assert!(!is_valid_build_info(&bad_version));
     }
 }

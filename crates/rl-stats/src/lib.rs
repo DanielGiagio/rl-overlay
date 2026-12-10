@@ -11,7 +11,7 @@ use crate::parser::{JsonStreamSplitter, parse_frame_with_player};
 
 pub async fn run_stats_listener(
     port: u16,
-    local_player_id: Option<String>,
+    resolve_player_id: impl Fn() -> Option<String> + Send + Sync + 'static,
     on_event: impl Fn(StatsEvent) + Send + Sync + 'static,
 ) {
     let addr = format!("127.0.0.1:{port}");
@@ -20,6 +20,9 @@ pub async fn run_stats_listener(
     loop {
         if let Ok(mut stream) = TcpStream::connect(&addr).await {
             on_event(StatsEvent::Connected);
+            // Re-discover the player's PrimaryId on each RL connection so launching the
+            // overlay before Rocket League's first run still resolves my_team cleanly.
+            let mut local_player_id = resolve_player_id();
             let mut splitter = JsonStreamSplitter::default();
             let mut last_snapshot: Option<MatchSnapshot> = None;
 
@@ -31,6 +34,9 @@ pub async fn run_stats_listener(
                     }
                     Ok(n) => {
                         for frame in splitter.push(&read_buf[..n]) {
+                            if local_player_id.is_none() {
+                                local_player_id = resolve_player_id();
+                            }
                             let Some(ev) =
                                 parse_frame_with_player(&frame, local_player_id.as_deref())
                             else {

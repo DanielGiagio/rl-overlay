@@ -61,6 +61,34 @@ pub fn decide_match_sync(
     MatchSyncDecision::Download
 }
 
+const MAX_REPLAY_BYTES: usize = 16 * 1024 * 1024;
+
+pub fn is_valid_replay_download_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    if rest.is_empty()
+        || url.len() > 2048
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    !host.is_empty()
+        && host != "localhost"
+        && host != "127.0.0.1"
+        && host != "::1"
+        && !host.starts_with('[')
+}
+
 pub fn build_http_client() -> Result<Client, String> {
     Client::builder()
         .timeout(Duration::from_secs(30))
@@ -69,7 +97,11 @@ pub fn build_http_client() -> Result<Client, String> {
 }
 
 pub async fn download_replay_bytes(client: &Client, url: &str) -> Result<Vec<u8>, String> {
-    let resp = client
+    if !is_valid_replay_download_url(url) {
+        return Err("refused invalid or non-HTTPS replay download URL".into());
+    }
+
+    let mut resp = client
         .get(url)
         .send()
         .await
@@ -77,15 +109,29 @@ pub async fn download_replay_bytes(client: &Client, url: &str) -> Result<Vec<u8>
         .error_for_status()
         .map_err(|e| format!("HTTP error: {e}"))?;
 
-    let bytes = resp
-        .bytes()
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_REPLAY_BYTES as u64)
+    {
+        return Err("replay response exceeds 16 MB safety limit".into());
+    }
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("read body failed: {e}"))?;
+        .map_err(|e| format!("read body failed: {e}"))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_REPLAY_BYTES {
+            return Err("replay response exceeds 16 MB safety limit".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
 
     if bytes.is_empty() {
         return Err("empty replay response".into());
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 /// Downloads all unsaved matches allowed by `filter` from PsyNet history into the configured
@@ -247,5 +293,24 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_download_url_validator_enforces_https() {
+        assert!(is_valid_replay_download_url(
+            "https://replays.psynet.gg/abc123.replay"
+        ));
+        assert!(!is_valid_replay_download_url(
+            "http://replays.psynet.gg/abc123.replay"
+        ));
+        assert!(!is_valid_replay_download_url(
+            "https://127.0.0.1/abc123.replay"
+        ));
+        assert!(!is_valid_replay_download_url(
+            "https://localhost/abc123.replay"
+        ));
+        assert!(!is_valid_replay_download_url(
+            "https://user:pass@replays.psynet.gg/abc123.replay"
+        ));
     }
 }

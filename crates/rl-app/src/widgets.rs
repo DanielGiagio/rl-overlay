@@ -375,7 +375,7 @@ impl OverlayWidget for SessionHudWidget {
                             });
                         } else {
                             ui.label(
-                                egui::RichText::new("Waiting for ranked match")
+                                egui::RichText::new("Waiting for tracked match")
                                     .size(10.5 * s)
                                     .color(theme::TEXT_MUTED),
                             );

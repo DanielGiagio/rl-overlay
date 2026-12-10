@@ -166,13 +166,17 @@ fn extract_session_result(
 
     let t0 = entry.match_info.team0_score;
     let t1 = entry.match_info.team1_score;
-    if t0 == t1 {
-        return None;
-    }
-    let won = if player.last_team == 0 {
-        t0 > t1
+    let won = if t0 != t1 {
+        if player.last_team == 0 {
+            t0 > t1
+        } else {
+            t1 > t0
+        }
+    } else if player.skills.valid && (player.skills.mu - player.skills.prev_mu).abs() > 1e-6 {
+        // Tied forfeit or abandon (e.g. 0-0 / 1-1): determine outcome from PsyNet MMR delta.
+        player.skills.mu > player.skills.prev_mu
     } else {
-        t1 > t0
+        return None;
     };
 
     let (mmr, prev_mmr) = if player.skills.valid {
@@ -211,5 +215,38 @@ mod tests {
         assert!(has_saved_tokens_in_dir(&dir, 1));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn infers_tied_forfeit_outcome_from_mmr_delta() {
+        use rlru::psynet::{Match, MatchPlayer, MatchSkills};
+
+        let entry = MatchEntry {
+            match_info: Match {
+                match_guid: "TIE-FF-1".into(),
+                record_start_timestamp: 2_000,
+                map_name: "Stadium_P".into(),
+                playlist: 11,
+                team0_score: 1,
+                team1_score: 1,
+                players: vec![MatchPlayer {
+                    player_id: "Epic|acct123|0".into(),
+                    last_team: 0,
+                    skills: MatchSkills {
+                        mu: 49.5,
+                        prev_mu: 50.0,
+                        valid: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+            },
+            replay_url: String::new(),
+        };
+
+        let res = extract_session_result(&entry, "acct123", None)
+            .expect("should infer loss on tied forfeit from negative MMR delta");
+        assert!(!res.won);
+        assert_eq!(res.match_guid, "TIE-FF-1");
     }
 }

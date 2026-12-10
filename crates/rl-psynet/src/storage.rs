@@ -14,8 +14,11 @@ pub fn is_scrim_playlist(playlist_id: Option<i32>) -> bool {
 
 pub fn resolve_scrim_base_dir(folders: &ReplayFolders, scrim: &ScrimSettings) -> Option<PathBuf> {
     let custom = scrim.custom_dir.trim();
-    if !custom.is_empty() {
-        return Some(PathBuf::from(custom));
+    if !custom.is_empty() && !custom.starts_with(r"\\") && !custom.starts_with("//") {
+        let p = PathBuf::from(custom);
+        if p.is_absolute() {
+            return Some(p);
+        }
     }
     folders.tagame_dir.as_ref().map(|d| d.join("Scrims"))
 }
@@ -155,10 +158,44 @@ impl ReplayIndex {
 }
 
 pub fn normalize_guid(guid: &str) -> String {
-    guid.chars()
+    let norm: String = guid
+        .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect::<String>()
-        .to_uppercase()
+        .to_uppercase();
+    if is_windows_reserved_name(&norm) {
+        format!("RL_{norm}")
+    } else {
+        norm
+    }
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    matches!(
+        name,
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 pub fn replay_file_name(match_guid: &str) -> String {
@@ -172,7 +209,14 @@ pub fn write_replay_to_targets(
     bytes: &[u8],
     targets: &[PathBuf],
 ) -> io::Result<Vec<PathBuf>> {
-    let file_name = replay_file_name(match_guid);
+    let norm = normalize_guid(match_guid);
+    if norm.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty match GUID after sanitization",
+        ));
+    }
+    let file_name = format!("{norm}.replay");
     let mut written = Vec::new();
 
     for dir in targets {
@@ -356,5 +400,15 @@ mod tests {
         assert!(second.exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn guards_empty_and_reserved_windows_guids() {
+        assert_eq!(normalize_guid("../con"), "RL_CON");
+        assert_eq!(normalize_guid("nul"), "RL_NUL");
+        assert_eq!(normalize_guid("...///"), "");
+
+        let err = write_replay_to_targets("...///", b"data", &[PathBuf::from(".")]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

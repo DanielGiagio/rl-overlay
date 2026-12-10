@@ -152,6 +152,8 @@ pub fn parse_frame_with_player(frame: &[u8], local_player_id: Option<&str>) -> O
         "MatchEnded" => {
             let winner_team = data
                 .get("WinnerTeamNum")
+                .or_else(|| data.get("WinnerTeam"))
+                .or_else(|| data.get("WinningTeam"))
                 .and_then(Value::as_i64)
                 .unwrap_or(-1) as i32;
             Some(StatsEvent::MatchEnded {
@@ -248,6 +250,9 @@ fn extract_player_team(player: &Value) -> Option<i32> {
 }
 
 fn player_matches_id(player: &Value, full_id: &str, core_id: Option<&str>) -> bool {
+    let core_lower = core_id
+        .filter(|s| s.len() >= 6)
+        .map(str::to_ascii_lowercase);
     for key in ["PrimaryId", "Id", "UniqueId", "OnlineId", "PlatformId"] {
         let Some(val) = player.get(key).and_then(Value::as_str) else {
             continue;
@@ -255,8 +260,8 @@ fn player_matches_id(player: &Value, full_id: &str, core_id: Option<&str>) -> bo
         if val.eq_ignore_ascii_case(full_id) {
             return true;
         }
-        if let Some(core) = core_id
-            && val.contains(core)
+        if let Some(ref core) = core_lower
+            && val.to_ascii_lowercase().contains(core.as_str())
         {
             return true;
         }
@@ -341,20 +346,33 @@ mod tests {
                     ]
                 },
                 "Players": [
-                    {"Name": "Opponent", "PrimaryId": "Epic|other|0", "TeamNum": 0},
-                    {"Name": "Deenoh", "PrimaryId": "Steam|76561198196378737|0", "TeamNum": 1}
+                    {"Name": "Opponent", "PrimaryId": "Epic|other0000000|0", "TeamNum": 0},
+                    {"Name": "PlayerOne", "PrimaryId": "Steam|76561198000000001|0", "TeamNum": 1}
                 ]
             }
         }"#;
 
         assert_eq!(
-            parse_frame_with_player(frame, Some("Steam|76561198196378737|0")),
+            parse_frame_with_player(frame, Some("Steam|76561198000000001|0")),
             Some(StatsEvent::MatchStateUpdated(MatchSnapshot {
                 match_guid: "RANK-1".into(),
                 playlist_id: Some(10),
                 arena: Some("DFHStadium".into()),
                 score: (1, 4),
                 my_team: Some(1),
+                is_replay: false,
+            }))
+        );
+
+        // Case-insensitive Epic hex ID matching should also resolve the local player's team.
+        assert_eq!(
+            parse_frame_with_player(frame, Some("Epic|OTHER0000000|0")),
+            Some(StatsEvent::MatchStateUpdated(MatchSnapshot {
+                match_guid: "RANK-1".into(),
+                playlist_id: Some(10),
+                arena: Some("DFHStadium".into()),
+                score: (1, 4),
+                my_team: Some(0),
                 is_replay: false,
             }))
         );

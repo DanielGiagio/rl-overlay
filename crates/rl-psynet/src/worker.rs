@@ -7,6 +7,7 @@ use rl_core::{
     ScrimSettings, SyncMode,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::storage::{ReplayFolders, ReplayIndex, normalize_guid, resolve_scrim_base_dir};
@@ -54,6 +55,7 @@ pub async fn run_psynet_worker(
     let mut login_ban_until: Option<Instant> = None;
     let mut last_sync_finished: Option<Instant> = None;
     let mut scheduled_sync: Option<Instant> = None;
+    let mut login_task: Option<JoinHandle<Result<String, String>>> = None;
 
     let initial_auth = epic::check_saved_login();
     let mut is_signed_in = matches!(initial_auth, AuthStatus::SignedIn { .. });
@@ -106,7 +108,12 @@ pub async fn run_psynet_worker(
                     }
                     PsynetCommand::NotifyGameLaunched => {
                         folders = ReplayFolders::discover_with_documents(known_documents.as_deref());
-                        if is_signed_in && waiting_for_game_update {
+                        // Only auto-retry right after launch in AfterMatch mode; in QuietOnGameExit
+                        // mode, wait until Rocket League closes so we never trigger Duplicate Login.
+                        if is_signed_in
+                            && waiting_for_game_update
+                            && sync_mode == SyncMode::AfterMatch
+                        {
                             scheduled_sync = Some(schedule_after_cooldown(
                                 Instant::now() + GAME_LAUNCH_RETRY_DELAY,
                                 login_ban_until,
@@ -123,21 +130,23 @@ pub async fn run_psynet_worker(
                         }
                     }
                     PsynetCommand::StartDeviceLogin => {
-                        let prompt_cb = std::sync::Arc::clone(&on_event);
-                        match epic::run_device_login(move |prompt| {
-                            prompt_cb(PsynetEvent::AuthChanged(AuthStatus::WaitingForBrowser(prompt)));
-                        }).await {
-                            Ok(account_label) => {
-                                is_signed_in = true;
-                                on_event(PsynetEvent::AuthChanged(AuthStatus::SignedIn { account_label }));
-                            }
-                            Err(err) => {
-                                is_signed_in = false;
-                                on_event(PsynetEvent::AuthChanged(AuthStatus::Error(err)));
-                            }
+                        if login_task.is_some() {
+                            continue;
                         }
+                        let prompt_cb = std::sync::Arc::clone(&on_event);
+                        login_task = Some(tokio::spawn(async move {
+                            epic::run_device_login(move |prompt| {
+                                prompt_cb(PsynetEvent::AuthChanged(AuthStatus::WaitingForBrowser(
+                                    prompt,
+                                )));
+                            })
+                            .await
+                        }));
                     }
                     PsynetCommand::SignOut => {
+                        if let Some(handle) = login_task.take() {
+                            handle.abort();
+                        }
                         let _ = epic::sign_out();
                         is_signed_in = false;
                         waiting_for_game_update = false;
@@ -209,6 +218,34 @@ pub async fn run_psynet_worker(
                         )
                         .await;
                         last_sync_finished = Some(Instant::now());
+                    }
+                }
+            }
+            login_res = async {
+                match login_task.as_mut() {
+                    Some(handle) => handle.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                login_task = None;
+                match login_res {
+                    Ok(Ok(account_label)) => {
+                        is_signed_in = true;
+                        on_event(PsynetEvent::AuthChanged(AuthStatus::SignedIn {
+                            account_label,
+                        }));
+                    }
+                    Ok(Err(err)) => {
+                        is_signed_in = false;
+                        on_event(PsynetEvent::AuthChanged(AuthStatus::Error(err)));
+                    }
+                    Err(join_err) => {
+                        if !join_err.is_cancelled() {
+                            is_signed_in = false;
+                            on_event(PsynetEvent::AuthChanged(AuthStatus::Error(format!(
+                                "Epic login task failed: {join_err}"
+                            ))));
+                        }
                     }
                 }
             }

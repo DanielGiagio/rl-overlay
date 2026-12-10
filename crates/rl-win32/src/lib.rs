@@ -1,12 +1,13 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
 use rl_core::{TargetRect, TargetSpec, TargetState, ToggleHotkey, Win32Event};
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, HWND, LPARAM,
+    LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, ClientToScreen, GetStockObject};
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -15,14 +16,14 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RegCloseKey, RegDeleteValueW,
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::Shell::{
     FOLDERID_Documents, KF_FLAG_DEFAULT, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NOTIFYICONDATAW, SHGetKnownFolderPath, Shell_NotifyIconW,
+    NOTIFYICONDATAW, SHGetKnownFolderPath, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -32,8 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, HICON, HWND_NOTOPMOST, HWND_TOPMOST, IDI_APPLICATION, IMAGE_ICON,
     IsIconic, IsWindow, KillTimer, LR_SHARED, LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING, MSG,
     PostMessageW, PostThreadMessageW, RegisterClassW, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN,
-    SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetClassLongPtrW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SM_CYSMICON, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
     WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
     WM_COMMAND, WM_CONTEXTMENU, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_QUIT,
@@ -170,6 +171,7 @@ fn run_message_loop(
     unsafe {
         shared_thread_id.store(GetCurrentThreadId(), Ordering::Release);
 
+        let mut current_hotkey_vk: Option<u32> = None;
         if let Err(err) = RegisterHotKey(
             None,
             HOTKEY_TOGGLE_ID,
@@ -180,6 +182,8 @@ fn run_message_loop(
                 "Warning: could not register {} hotkey: {err}",
                 initial_hotkey.label()
             );
+        } else {
+            current_hotkey_vk = Some(initial_hotkey.vk_code());
         }
 
         let tray_hwnd = create_tray_window();
@@ -237,6 +241,11 @@ fn run_message_loop(
                     let _ = UnregisterHotKey(None, HOTKEY_TOGGLE_ID);
                     if let Err(err) = RegisterHotKey(None, HOTKEY_TOGGLE_ID, MOD_NOREPEAT, new_vk) {
                         eprintln!("Warning: could not rebind hotkey (vk 0x{new_vk:X}): {err}");
+                        if let Some(prev_vk) = current_hotkey_vk {
+                            let _ = RegisterHotKey(None, HOTKEY_TOGGLE_ID, MOD_NOREPEAT, prev_vk);
+                        }
+                    } else {
+                        current_hotkey_vk = Some(new_vk);
                     }
                 }
                 WM_TIMER if msg.hwnd.is_invalid() => refresh_target(),
@@ -720,5 +729,135 @@ pub fn primary_logical_screen_size() -> Option<(f32, f32)> {
         let dpi = GetDpiForSystem();
         let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
         Some((w as f32 / scale, (h as f32 / scale - 1.0).max(1.0)))
+    }
+}
+
+/// Process-lifetime guard backed by a named Windows mutex so launching `rl-app.exe` twice
+/// cannot create duplicate tray icons or race on settings/replay files.
+pub struct SingleInstanceGuard {
+    handle: HANDLE,
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+/// Attempts to acquire the per-session single-instance mutex.
+/// Returns `None` if another instance of the overlay is already running.
+pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    let name = to_wide_null(r"Local\DeenohRLOverlaySingleInstance");
+    unsafe {
+        let handle = CreateMutexW(None, false, PCWSTR(name.as_ptr())).ok()?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        Some(SingleInstanceGuard { handle })
+    }
+}
+
+/// Validates that `url` is a clean `https://` URL pointing strictly to an Epic Games domain
+/// (`epicgames.com` or `*.epicgames.com`), rejecting userinfo (`@`), whitespace, and control chars.
+pub fn is_valid_epic_https_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    if rest.is_empty() || url.len() > 2048 {
+        return false;
+    }
+    if url.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '"' | '\'' | '<' | '>' | '\\' | '^' | '|' | '`')
+    }) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    host == "epicgames.com" || host.ends_with(".epicgames.com")
+}
+
+/// Opens a validated Epic Games `https://` URL directly via `ShellExecuteW` (never `cmd.exe`).
+pub fn open_epic_https_url(url: &str) -> bool {
+    if !is_valid_epic_https_url(url) {
+        return false;
+    }
+    let verb = to_wide_null("open");
+    let target = to_wide_null(url);
+    unsafe {
+        let res = ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        (res.0 as usize) > 32
+    }
+}
+
+/// Opens an existing local directory in Windows Explorer via `ShellExecuteW("explore", ...)`.
+/// Refuses non-directories so tampered paths or Explorer switches cannot be executed.
+pub fn open_directory(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let Some(path_str) = dir.to_str() else {
+        return false;
+    };
+    let verb = to_wide_null("explore");
+    let target = to_wide_null(path_str);
+    unsafe {
+        let res = ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        (res.0 as usize) > 32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn epic_https_url_validator_blocks_injection_and_spoofing() {
+        assert!(is_valid_epic_https_url(
+            "https://www.epicgames.com/activate?userCode=ABCD-EFGH"
+        ));
+        assert!(is_valid_epic_https_url("https://epicgames.com/id/login"));
+
+        assert!(!is_valid_epic_https_url(
+            "http://www.epicgames.com/activate"
+        ));
+        assert!(!is_valid_epic_https_url(
+            "https://www.epicgames.com/activate?a=1|calc"
+        ));
+        assert!(!is_valid_epic_https_url(
+            "https://www.epicgames.com/activate \"& calc.exe"
+        ));
+        assert!(!is_valid_epic_https_url(
+            "https://epicgames.com@evil.example/activate"
+        ));
+        assert!(!is_valid_epic_https_url(
+            "https://notepicgames.com/activate"
+        ));
+        assert!(!is_valid_epic_https_url("file:///C:/Windows/System32"));
     }
 }
