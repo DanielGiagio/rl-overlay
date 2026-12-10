@@ -45,6 +45,7 @@ pub struct WidgetContext<'a> {
     pub hotkey_label: &'a str,
     pub hud_corner: HudCorner,
     pub hud_opacity_pct: u8,
+    pub hud_scale_pct: u8,
     pub hud_stack_offset: Cell<f32>,
     pub badge_state: &'a BadgeState,
     pub session_hud: Option<&'a SessionHudData>,
@@ -60,6 +61,10 @@ pub trait OverlayWidget {
 
 const HUD_MARGIN: f32 = 20.0;
 const HUD_STACK_GAP: f32 = 10.0;
+
+fn hud_scale(pct: u8) -> f32 {
+    f32::from(pct.clamp(70, 150)) / 100.0
+}
 
 fn hud_anchor(corner: HudCorner, stack_offset: f32) -> (egui::Align2, [f32; 2]) {
     match corner {
@@ -114,6 +119,7 @@ impl OverlayWidget for StatusBadgeWidget {
 
     fn draw(&mut self, ctx: &egui::Context, state: &WidgetContext<'_>) {
         let hk = state.hotkey_label;
+        let s = hud_scale(state.hud_scale_pct);
         let (dot_color, border_accent, title, subtitle) = match state.badge_state {
             BadgeState::Recording { mode_label, score } => (
                 theme::EMERALD,
@@ -145,42 +151,49 @@ impl OverlayWidget for StatusBadgeWidget {
 
         let stack_offset = state.hud_stack_offset.get();
         let (align, offset) = hud_anchor(state.hud_corner, stack_offset);
+        let pad_x = (14.0 * s).round() as i8;
+        let pad_y = (9.0 * s).round() as i8;
+        let radius = (10.0 * s).round().clamp(4.0, 18.0) as u8;
         let area_resp = egui::Area::new(egui::Id::unique("status_badge_widget"))
             .anchor(align, offset)
             .interactable(false)
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(theme::hud_surface(state.hud_opacity_pct))
-                    .corner_radius(egui::CornerRadius::same(10))
-                    .inner_margin(egui::Margin::symmetric(14, 9))
+                    .corner_radius(egui::CornerRadius::same(radius))
+                    .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                     .stroke(egui::Stroke::new(
                         1.0,
                         theme::hud_border(border_accent, state.hud_opacity_pct),
                     ))
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.spacing_mut().item_spacing.y = 3.0 * s;
                         ui.horizontal(|ui| {
-                            let (rect, _) =
-                                ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                            ui.painter().circle_filled(rect.center(), 4.0, dot_color);
-                            ui.add_space(4.0);
+                            let dot_d = 8.0 * s;
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(dot_d, dot_d),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter()
+                                .circle_filled(rect.center(), dot_d * 0.5, dot_color);
+                            ui.add_space(4.0 * s);
                             ui.label(
                                 egui::RichText::new(title)
-                                    .size(12.5)
+                                    .size(12.5 * s)
                                     .strong()
                                     .color(theme::TEXT_PRIMARY),
                             );
                         });
                         ui.label(
                             egui::RichText::new(subtitle)
-                                .size(11.0)
+                                .size(11.0 * s)
                                 .color(theme::TEXT_SECONDARY),
                         );
                     });
             });
         state
             .hud_stack_offset
-            .set(stack_offset + area_resp.response.rect.height() + HUD_STACK_GAP);
+            .set(stack_offset + area_resp.response.rect.height() + HUD_STACK_GAP * s);
     }
 }
 
@@ -220,6 +233,10 @@ impl OverlayWidget for ToastWidget {
         let remaining = toast.expires_at.saturating_duration_since(now);
         ctx.request_repaint_after(remaining + Duration::from_millis(20));
 
+        let s = hud_scale(state.hud_scale_pct);
+        let pad_x = (16.0 * s).round() as i8;
+        let pad_y = (11.0 * s).round() as i8;
+        let radius = (10.0 * s).round().clamp(4.0, 18.0) as u8;
         let (align, offset) = toast_anchor(state.hud_corner);
         egui::Area::new(egui::Id::unique("toast_widget"))
             .anchor(align, offset)
@@ -227,19 +244,20 @@ impl OverlayWidget for ToastWidget {
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(theme::hud_surface(state.hud_opacity_pct.max(85)))
-                    .corner_radius(egui::CornerRadius::same(10))
-                    .inner_margin(egui::Margin::symmetric(16, 11))
+                    .corner_radius(egui::CornerRadius::same(radius))
+                    .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                     .stroke(egui::Stroke::new(1.2, toast.accent))
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0 * s;
                         ui.label(
                             egui::RichText::new(&toast.title)
-                                .size(12.5)
+                                .size(12.5 * s)
                                 .strong()
                                 .color(theme::TEXT_PRIMARY),
                         );
                         ui.label(
                             egui::RichText::new(&toast.detail)
-                                .size(11.5)
+                                .size(11.5 * s)
                                 .color(theme::TEXT_SECONDARY),
                         );
                     });
@@ -280,6 +298,7 @@ impl OverlayWidget for SessionHudWidget {
             return;
         }
 
+        let s = hud_scale(state.hud_scale_pct);
         let delta_rounded = data.delta_mmr.round() as i32;
         let (delta_text, delta_color) = if delta_rounded > 0 {
             (format!("+{delta_rounded}"), theme::EMERALD)
@@ -291,37 +310,44 @@ impl OverlayWidget for SessionHudWidget {
 
         let stack_offset = state.hud_stack_offset.get();
         let (align, offset) = hud_anchor(state.hud_corner, stack_offset);
+        let pad_x = (14.0 * s).round() as i8;
+        let pad_y = (9.0 * s).round() as i8;
+        let radius = (10.0 * s).round().clamp(4.0, 18.0) as u8;
         let area_resp = egui::Area::new(egui::Id::unique("session_hud_widget"))
             .anchor(align, offset)
             .interactable(false)
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(theme::hud_surface(state.hud_opacity_pct))
-                    .corner_radius(egui::CornerRadius::same(10))
-                    .inner_margin(egui::Margin::symmetric(14, 9))
+                    .corner_radius(egui::CornerRadius::same(radius))
+                    .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                     .stroke(egui::Stroke::new(
                         1.0,
                         theme::hud_border(theme::BORDER_SUBTLE, state.hud_opacity_pct),
                     ))
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.spacing_mut().item_spacing.y = 3.0 * s;
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new("SESSION")
-                                    .size(11.0)
+                                    .size(11.0 * s)
                                     .strong()
                                     .color(theme::TEXT_SECONDARY),
                             );
                             ui.label(
                                 egui::RichText::new(format!("{}W", data.wins))
-                                    .size(12.5)
+                                    .size(12.5 * s)
                                     .strong()
                                     .color(theme::EMERALD),
                             );
-                            ui.label(egui::RichText::new("-").size(12.0).color(theme::TEXT_MUTED));
+                            ui.label(
+                                egui::RichText::new("-")
+                                    .size(12.0 * s)
+                                    .color(theme::TEXT_MUTED),
+                            );
                             ui.label(
                                 egui::RichText::new(format!("{}L", data.losses))
-                                    .size(12.5)
+                                    .size(12.5 * s)
                                     .strong()
                                     .color(theme::CORAL),
                             );
@@ -335,20 +361,22 @@ impl OverlayWidget for SessionHudWidget {
                                     .unwrap_or_else(|| playlist.clone());
                                 ui.label(
                                     egui::RichText::new(mmr_part)
-                                        .size(11.0)
+                                        .size(11.0 * s)
                                         .color(theme::TEXT_PRIMARY),
                                 );
-                                ui.label(
-                                    egui::RichText::new(format!("({delta_text})"))
-                                        .size(11.0)
-                                        .strong()
-                                        .color(delta_color),
-                                );
+                                if data.current_mmr.is_some() {
+                                    ui.label(
+                                        egui::RichText::new(format!("({delta_text})"))
+                                            .size(11.0 * s)
+                                            .strong()
+                                            .color(delta_color),
+                                    );
+                                }
                             });
                         } else {
                             ui.label(
                                 egui::RichText::new("Waiting for ranked match")
-                                    .size(10.5)
+                                    .size(10.5 * s)
                                     .color(theme::TEXT_MUTED),
                             );
                         }
@@ -356,6 +384,6 @@ impl OverlayWidget for SessionHudWidget {
             });
         state
             .hud_stack_offset
-            .set(stack_offset + area_resp.response.rect.height() + HUD_STACK_GAP);
+            .set(stack_offset + area_resp.response.rect.height() + HUD_STACK_GAP * s);
     }
 }

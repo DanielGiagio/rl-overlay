@@ -67,6 +67,10 @@ impl JsonStreamSplitter {
 }
 
 pub fn parse_frame(frame: &[u8]) -> Option<StatsEvent> {
+    parse_frame_with_player(frame, None)
+}
+
+pub fn parse_frame_with_player(frame: &[u8], local_player_id: Option<&str>) -> Option<StatsEvent> {
     let root: Value = serde_json::from_slice(frame).ok()?;
     let event_name = root.get("Event")?.as_str()?;
 
@@ -107,9 +111,17 @@ pub fn parse_frame(frame: &[u8]) -> Option<StatsEvent> {
 
             let mut blue_score = 0i32;
             let mut orange_score = 0i32;
-            if let Some(teams) = game.get("Teams").and_then(Value::as_array) {
+            let teams = game
+                .get("Teams")
+                .or_else(|| data.get("Teams"))
+                .and_then(Value::as_array);
+            if let Some(teams) = teams {
                 for team in teams {
-                    let team_num = team.get("TeamNum").and_then(Value::as_i64).unwrap_or(-1);
+                    let team_num = team
+                        .get("TeamNum")
+                        .or_else(|| team.get("Team"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(-1);
                     let score = team.get("Score").and_then(Value::as_i64).unwrap_or(0) as i32;
                     match team_num {
                         0 => blue_score = score,
@@ -119,11 +131,14 @@ pub fn parse_frame(frame: &[u8]) -> Option<StatsEvent> {
                 }
             }
 
+            let my_team = detect_my_team(&data, game, is_replay, local_player_id);
+
             Some(StatsEvent::MatchStateUpdated(MatchSnapshot {
                 match_guid,
                 playlist_id,
                 arena,
                 score: (blue_score, orange_score),
+                my_team,
                 is_replay,
             }))
         }
@@ -158,6 +173,95 @@ pub fn parse_frame(frame: &[u8]) -> Option<StatsEvent> {
         }
         _ => None,
     }
+}
+
+fn detect_my_team(
+    data: &Value,
+    game: &Value,
+    is_replay: bool,
+    local_player_id: Option<&str>,
+) -> Option<i32> {
+    let players_val = data.get("Players").or_else(|| game.get("Players"))?;
+    let players: Vec<&Value> = match players_val {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Object(map) => map.values().collect(),
+        _ => return None,
+    };
+
+    let core_id = local_player_id.and_then(|id| {
+        let mut parts = id.split('|');
+        let _platform = parts.next()?;
+        parts.next().filter(|s| !s.is_empty())
+    });
+
+    // 1. Explicit local-player flag if exported by the Stats API.
+    for p in &players {
+        let is_local = p
+            .get("bLocalPlayer")
+            .or_else(|| p.get("bIsLocalPlayer"))
+            .or_else(|| p.get("IsLocalPlayer"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if is_local && let Some(team) = extract_player_team(p) {
+            return Some(team);
+        }
+    }
+
+    // 2. Match against the player's PrimaryId discovered from Launch.log.
+    if let Some(local_id) = local_player_id {
+        for p in &players {
+            if player_matches_id(p, local_id, core_id)
+                && let Some(team) = extract_player_team(p)
+            {
+                return Some(team);
+            }
+        }
+    }
+
+    // 3. Fallback: match active camera target when in live gameplay.
+    if !is_replay
+        && let Some(target) = game
+            .get("Target")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    {
+        for p in &players {
+            let matches_target = ["Id", "PrimaryId", "Name"]
+                .iter()
+                .filter_map(|k| p.get(*k).and_then(Value::as_str))
+                .any(|v| v.eq_ignore_ascii_case(target));
+            if matches_target && let Some(team) = extract_player_team(p) {
+                return Some(team);
+            }
+        }
+    }
+
+    None
+}
+
+fn extract_player_team(player: &Value) -> Option<i32> {
+    let t = player
+        .get("TeamNum")
+        .or_else(|| player.get("Team"))
+        .and_then(Value::as_i64)? as i32;
+    matches!(t, 0 | 1).then_some(t)
+}
+
+fn player_matches_id(player: &Value, full_id: &str, core_id: Option<&str>) -> bool {
+    for key in ["PrimaryId", "Id", "UniqueId", "OnlineId", "PlatformId"] {
+        let Some(val) = player.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        if val.eq_ignore_ascii_case(full_id) {
+            return true;
+        }
+        if let Some(core) = core_id
+            && val.contains(core)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -215,6 +319,42 @@ mod tests {
                 playlist_id: Some(6),
                 arena: Some("Mannfield".into()),
                 score: (3, 2),
+                my_team: None,
+                is_replay: false,
+            }))
+        );
+    }
+
+    #[test]
+    fn detects_local_player_team_from_primary_id() {
+        let frame = br#"{
+            "Event": "UpdateState",
+            "Data": {
+                "MatchGuid": "RANK-1",
+                "Game": {
+                    "PlaylistId": 10,
+                    "bReplay": false,
+                    "Arena": "DFHStadium",
+                    "Teams": [
+                        {"TeamNum": 0, "Score": 1},
+                        {"TeamNum": 1, "Score": 4}
+                    ]
+                },
+                "Players": [
+                    {"Name": "Opponent", "PrimaryId": "Epic|other|0", "TeamNum": 0},
+                    {"Name": "Deenoh", "PrimaryId": "Steam|76561198196378737|0", "TeamNum": 1}
+                ]
+            }
+        }"#;
+
+        assert_eq!(
+            parse_frame_with_player(frame, Some("Steam|76561198196378737|0")),
+            Some(StatsEvent::MatchStateUpdated(MatchSnapshot {
+                match_guid: "RANK-1".into(),
+                playlist_id: Some(10),
+                arena: Some("DFHStadium".into()),
+                score: (1, 4),
+                my_team: Some(1),
                 is_replay: false,
             }))
         );

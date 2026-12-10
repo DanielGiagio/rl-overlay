@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -8,11 +9,13 @@ use rl_core::{
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::Instant;
 
-use crate::storage::{ReplayFolders, ReplayIndex, resolve_scrim_base_dir};
+use crate::storage::{ReplayFolders, ReplayIndex, normalize_guid, resolve_scrim_base_dir};
 use crate::{build_http_client, epic, sync_replays};
 
-const AFTER_MATCH_DELAY: Duration = Duration::from_secs(15);
-const GAME_EXIT_DELAY: Duration = Duration::from_secs(3);
+const AFTER_MATCH_DELAY: Duration = Duration::from_secs(20);
+const GAME_EXIT_DELAY: Duration = Duration::from_secs(6);
+const PENDING_RETRY_DELAY: Duration = Duration::from_secs(25);
+const MAX_PENDING_RETRIES: u8 = 2;
 const GAME_LAUNCH_RETRY_DELAY: Duration = Duration::from_secs(5);
 const LOGIN_BAN_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 const MIN_MANUAL_SYNC_GAP: Duration = Duration::from_secs(3);
@@ -45,7 +48,8 @@ pub async fn run_psynet_worker(
     let mut sync_mode = initial_settings.sync_mode;
     let mut save_filter = initial_settings.save_filter;
     let mut scrim = initial_settings.scrim;
-    let mut has_pending_matches = false;
+    let mut pending_guids: HashSet<String> = HashSet::new();
+    let mut pending_retries: u8 = 0;
     let mut waiting_for_game_update = false;
     let mut login_ban_until: Option<Instant> = None;
     let mut last_sync_finished: Option<Instant> = None;
@@ -83,11 +87,16 @@ pub async fn run_psynet_worker(
                     }
                     PsynetCommand::MarkSavedLocally(guid) => {
                         if !guid.is_empty() {
+                            let norm = normalize_guid(&guid);
+                            pending_guids.remove(&norm);
                             let _ = index.mark_saved(&guid);
                         }
                     }
-                    PsynetCommand::NotifyMatchQueued => {
-                        has_pending_matches = true;
+                    PsynetCommand::NotifyMatchQueued(guid) => {
+                        if !guid.is_empty() {
+                            pending_guids.insert(normalize_guid(&guid));
+                        }
+                        pending_retries = 0;
                         if is_signed_in && sync_mode == SyncMode::AfterMatch {
                             scheduled_sync = Some(schedule_after_cooldown(
                                 Instant::now() + AFTER_MATCH_DELAY,
@@ -105,7 +114,8 @@ pub async fn run_psynet_worker(
                         }
                     }
                     PsynetCommand::NotifyGameExited => {
-                        if is_signed_in && (has_pending_matches || waiting_for_game_update) {
+                        pending_retries = 0;
+                        if is_signed_in && (!pending_guids.is_empty() || waiting_for_game_update) {
                             scheduled_sync = Some(schedule_after_cooldown(
                                 Instant::now() + GAME_EXIT_DELAY,
                                 login_ban_until,
@@ -134,6 +144,8 @@ pub async fn run_psynet_worker(
                         login_ban_until = None;
                         last_sync_finished = None;
                         scheduled_sync = None;
+                        pending_guids.clear();
+                        pending_retries = 0;
                         on_event(PsynetEvent::AuthChanged(AuthStatus::SignedOut));
                     }
                     PsynetCommand::SyncNow => {
@@ -141,6 +153,7 @@ pub async fn run_psynet_worker(
                             on_event(PsynetEvent::SyncFinished {
                                 downloaded: 0,
                                 skipped: 0,
+                                saved_guids: Vec::new(),
                                 errors: vec!["Sign in with Epic first.".into()],
                             });
                             continue;
@@ -152,6 +165,7 @@ pub async fn run_psynet_worker(
                                 on_event(PsynetEvent::SyncFinished {
                                     downloaded: 0,
                                     skipped: 0,
+                                    saved_guids: Vec::new(),
                                     errors: vec![format!(
                                         "PsyNet login cooldown active — try again in about {mins} min."
                                     )],
@@ -166,6 +180,7 @@ pub async fn run_psynet_worker(
                             on_event(PsynetEvent::SyncFinished {
                                 downloaded: 0,
                                 skipped: 0,
+                                saved_guids: Vec::new(),
                                 errors: vec![
                                     "Just synced — wait a few seconds before syncing again.".into(),
                                 ],
@@ -174,6 +189,7 @@ pub async fn run_psynet_worker(
                         }
 
                         scheduled_sync = None;
+                        pending_retries = 0;
                         execute_sync(
                             &client,
                             known_documents.as_deref(),
@@ -182,8 +198,10 @@ pub async fn run_psynet_worker(
                             &save_filter,
                             &scrim,
                             local_utc_offset_secs,
+                            false,
                             &mut index,
-                            &mut has_pending_matches,
+                            &mut pending_guids,
+                            &mut pending_retries,
                             &mut waiting_for_game_update,
                             &mut login_ban_until,
                             &mut scheduled_sync,
@@ -218,8 +236,10 @@ pub async fn run_psynet_worker(
                         &save_filter,
                         &scrim,
                         local_utc_offset_secs,
+                        true,
                         &mut index,
-                        &mut has_pending_matches,
+                        &mut pending_guids,
+                        &mut pending_retries,
                         &mut waiting_for_game_update,
                         &mut login_ban_until,
                         &mut scheduled_sync,
@@ -242,8 +262,10 @@ async fn execute_sync(
     save_filter: &AutoSaveFilter,
     scrim: &ScrimSettings,
     local_utc_offset_secs: i64,
+    allow_pending_retry: bool,
     index: &mut ReplayIndex,
-    has_pending_matches: &mut bool,
+    pending_guids: &mut HashSet<String>,
+    pending_retries: &mut u8,
     waiting_for_game_update: &mut bool,
     login_ban_until: &mut Option<Instant>,
     scheduled_sync: &mut Option<Instant>,
@@ -275,9 +297,40 @@ async fn execute_sync(
                 index,
             )
             .await;
-            if summary.failed.is_empty() {
-                *has_pending_matches = false;
+
+            // Remove every pending GUID that is now confirmed saved in ReplayIndex.
+            let mut saved_guids = Vec::new();
+            for m in &matches {
+                if index.is_saved(&m.match_guid) {
+                    let norm = normalize_guid(&m.match_guid);
+                    pending_guids.remove(&norm);
+                    saved_guids.push(norm);
+                }
             }
+            pending_guids.retain(|g| {
+                if index.is_saved(g) {
+                    saved_guids.push(g.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+
+            // If PsyNet hasn't finished publishing a just-completed match yet, retry automatically.
+            if allow_pending_retry
+                && summary.failed.is_empty()
+                && !pending_guids.is_empty()
+                && *pending_retries < MAX_PENDING_RETRIES
+            {
+                *pending_retries += 1;
+                *scheduled_sync = Some(schedule_after_cooldown(
+                    Instant::now() + PENDING_RETRY_DELAY,
+                    *login_ban_until,
+                ));
+            } else if pending_guids.is_empty() {
+                *pending_retries = 0;
+            }
+
             on_event(PsynetEvent::RecentReplaysUpdated(
                 index.recent_replays().to_vec(),
             ));
@@ -289,6 +342,7 @@ async fn execute_sync(
             on_event(PsynetEvent::SyncFinished {
                 downloaded: summary.downloaded,
                 skipped: summary.skipped_existing,
+                saved_guids,
                 errors,
             });
         }
@@ -298,13 +352,14 @@ async fn execute_sync(
             } else if err.is_login_banned() {
                 let until = Instant::now() + LOGIN_BAN_COOLDOWN;
                 *login_ban_until = Some(until);
-                if *has_pending_matches {
+                if !pending_guids.is_empty() {
                     *scheduled_sync = Some(until);
                 }
             }
             on_event(PsynetEvent::SyncFinished {
                 downloaded: 0,
                 skipped: 0,
+                saved_guids: Vec::new(),
                 errors: vec![err.user_message()],
             });
         }

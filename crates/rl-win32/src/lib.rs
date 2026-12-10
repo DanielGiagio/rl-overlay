@@ -10,6 +10,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, ClientToScreen, GetStockObject};
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RegCloseKey, RegDeleteValueW,
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -17,7 +18,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::Shell::{
     FOLDERID_Documents, KF_FLAG_DEFAULT, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
@@ -27,14 +28,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, FindWindowW, GCLP_HBRBACKGROUND, GWL_EXSTYLE, GetClientRect,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId,
-    IDI_APPLICATION, IsIconic, IsWindow, KillTimer, LoadIconW, MF_SEPARATOR, MF_STRING, MSG,
-    PostMessageW, PostThreadMessageW, RegisterClassW, SetClassLongPtrW, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_HOTKEY, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_TRANSPARENT,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowThreadProcessId, HICON, HWND_NOTOPMOST, HWND_TOPMOST, IDI_APPLICATION, IMAGE_ICON,
+    IsIconic, IsWindow, KillTimer, LR_SHARED, LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING, MSG,
+    PostMessageW, PostThreadMessageW, RegisterClassW, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN,
+    SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetClassLongPtrW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+    WM_COMMAND, WM_CONTEXTMENU, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_QUIT,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
 };
 use windows::core::PCWSTR;
 
@@ -300,7 +303,26 @@ unsafe fn add_tray_icon(hwnd: HWND) -> Option<NOTIFYICONDATAW> {
         *dst = src;
     }
 
-    let icon = unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() };
+    let icon = unsafe {
+        GetModuleHandleW(None)
+            .ok()
+            .and_then(|hmod| {
+                let cx = GetSystemMetrics(SM_CXSMICON);
+                let cy = GetSystemMetrics(SM_CYSMICON);
+                LoadImageW(
+                    Some(hmod.into()),
+                    PCWSTR(std::ptr::without_provenance::<u16>(1)),
+                    IMAGE_ICON,
+                    cx,
+                    cy,
+                    LR_SHARED,
+                )
+                .ok()
+                .map(|h| HICON(h.0))
+            })
+            .or_else(|| LoadIconW(None, IDI_APPLICATION).ok())
+            .unwrap_or_default()
+    };
     let nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -512,20 +534,68 @@ pub fn init_overlay_window(raw_hwnd: isize) {
 /// Toggles ONLY WS_EX_TRANSPARENT while keeping WS_EX_LAYERED intact so DWM
 /// never tears down the transparent surface and repaints it white.
 pub fn set_click_through(raw_hwnd: isize, passthrough: bool) {
+    set_click_through_ex(raw_hwnd, passthrough, true);
+}
+
+/// Toggles click-through and optional `WS_EX_NOACTIVATE` while keeping `WS_EX_LAYERED` intact.
+/// Keeping `no_activate = true` when interactive over Rocket League allows mouse clicks and
+/// dragging without stealing foreground focus, so Rocket League never mutes game audio.
+pub fn set_click_through_ex(raw_hwnd: isize, passthrough: bool, no_activate: bool) {
     if raw_hwnd == 0 {
         return;
     }
     let hwnd = HWND(raw_hwnd as *mut c_void);
     unsafe {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let next = if passthrough {
-            ex_style | WS_EX_LAYERED.0 as isize | WS_EX_TRANSPARENT.0 as isize
+        let mut next = ex_style | WS_EX_LAYERED.0 as isize;
+        if passthrough {
+            next |= WS_EX_TRANSPARENT.0 as isize | WS_EX_NOACTIVATE.0 as isize;
         } else {
-            (ex_style | WS_EX_LAYERED.0 as isize) & !(WS_EX_TRANSPARENT.0 as isize)
-        };
+            next &= !(WS_EX_TRANSPARENT.0 as isize);
+            if no_activate {
+                next |= WS_EX_NOACTIVATE.0 as isize;
+            } else {
+                next &= !(WS_EX_NOACTIVATE.0 as isize);
+            }
+        }
         if next != ex_style {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
         }
+    }
+}
+
+/// Switches between `HWND_TOPMOST` (in-game overlay) and `HWND_NOTOPMOST` (standalone tray
+/// window) via `SetWindowPos` directly, avoiding `winit`'s `WindowLevel` command which rebuilds
+/// `GWL_EXSTYLE` from cached `WindowFlags` and re-applies `WS_EX_TRANSPARENT`.
+pub fn set_always_on_top(raw_hwnd: isize, topmost: bool) {
+    if raw_hwnd == 0 {
+        return;
+    }
+    let hwnd = HWND(raw_hwnd as *mut c_void);
+    let insert_after = if topmost {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(insert_after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
     }
 }
 
@@ -635,5 +705,20 @@ pub fn local_utc_offset_secs() -> i64 {
         };
         // Windows Bias is defined as UTC = local + Bias (in minutes).
         -((tzi.Bias + extra_bias) as i64) * 60
+    }
+}
+
+/// Returns the primary monitor's logical size `(width, height - 1)` for full-screen
+/// drag bounds when the menu is opened from the system tray before Rocket League launches.
+pub fn primary_logical_screen_size() -> Option<(f32, f32)> {
+    unsafe {
+        let w = GetSystemMetrics(SM_CXSCREEN);
+        let h = GetSystemMetrics(SM_CYSCREEN);
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let dpi = GetDpiForSystem();
+        let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+        Some((w as f32 / scale, (h as f32 / scale - 1.0).max(1.0)))
     }
 }

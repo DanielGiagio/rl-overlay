@@ -188,12 +188,84 @@ impl AutoSaveFilter {
     }
 }
 
+/// Controls which online game-mode categories count toward the Session W-L counter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionFilter {
+    pub competitive: bool,
+    pub casual: bool,
+    pub tournaments: bool,
+    pub private_matches: bool,
+    pub other_online: bool,
+}
+
+impl Default for SessionFilter {
+    fn default() -> Self {
+        Self {
+            competitive: true,
+            casual: false,
+            tournaments: false,
+            private_matches: false,
+            other_online: false,
+        }
+    }
+}
+
+impl SessionFilter {
+    pub fn allows(&self, category: PlaylistCategory) -> bool {
+        match category {
+            PlaylistCategory::Competitive => self.competitive,
+            PlaylistCategory::Casual => self.casual,
+            PlaylistCategory::Tournament => self.tournaments,
+            PlaylistCategory::Private => self.private_matches,
+            PlaylistCategory::OtherOnline => self.other_online,
+            PlaylistCategory::Offline => false,
+        }
+    }
+
+    /// Short human-readable label of active tracked modes (e.g. "Ranked", "Ranked + Casual", "All Online").
+    pub fn summary_label(&self) -> String {
+        if self.competitive
+            && self.casual
+            && self.tournaments
+            && self.private_matches
+            && self.other_online
+        {
+            return "All Online".into();
+        }
+        let mut parts = Vec::new();
+        if self.competitive {
+            parts.push("Ranked");
+        }
+        if self.casual {
+            parts.push("Casual");
+        }
+        if self.tournaments {
+            parts.push("Tournaments");
+        }
+        if self.private_matches {
+            parts.push("Private");
+        }
+        if self.other_online {
+            parts.push("Other");
+        }
+        if parts.is_empty() {
+            "None selected".into()
+        } else {
+            parts.join(" + ")
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchSnapshot {
     pub match_guid: String,
     pub playlist_id: Option<i32>,
     pub arena: Option<String>,
+    /// `(team0_blue, team1_orange)` raw scores from Rocket League Stats API.
     pub score: (i32, i32),
+    /// Local player's team index (`Some(0)` = Blue, `Some(1)` = Orange) if detected.
+    pub my_team: Option<i32>,
     pub is_replay: bool,
 }
 
@@ -268,7 +340,7 @@ pub enum PsynetCommand {
     UpdateFilter(AutoSaveFilter),
     UpdateScrim(ScrimSettings),
     MarkSavedLocally(String),
-    NotifyMatchQueued,
+    NotifyMatchQueued(String),
     NotifyGameLaunched,
     NotifyGameExited,
 }
@@ -299,7 +371,8 @@ pub struct SessionPlaylistSummary {
     pub delta_mmr: f64,
 }
 
-/// Tracks Competitive W/L and cumulative MMR delta for the current play session.
+/// Tracks online match W/L and cumulative MMR delta for the current play session,
+/// filtered dynamically by the user's chosen [`SessionFilter`].
 #[derive(Debug, Clone)]
 pub struct SessionTracker {
     started_at_unix: i64,
@@ -329,8 +402,8 @@ impl SessionTracker {
         self.matches.clear();
     }
 
-    pub fn record(&mut self, item: SessionMatchResult) {
-        if classify_playlist(item.playlist_id) != PlaylistCategory::Competitive {
+    pub fn record(&mut self, mut item: SessionMatchResult) {
+        if classify_playlist(item.playlist_id) == PlaylistCategory::Offline {
             return;
         }
         if item.timestamp < self.started_at_unix {
@@ -339,6 +412,15 @@ impl SessionTracker {
         let key = item.match_guid.to_ascii_uppercase();
         if key.is_empty() {
             return;
+        }
+        // Preserve previously synced MMR if a local-only update arrives for the same match.
+        if let Some(existing) = self.matches.get(&key) {
+            if item.mmr.is_none() {
+                item.mmr = existing.mmr;
+            }
+            if item.prev_mmr.is_none() {
+                item.prev_mmr = existing.prev_mmr;
+            }
         }
         self.matches.insert(key, item);
     }
@@ -349,10 +431,14 @@ impl SessionTracker {
         }
     }
 
-    pub fn wins_losses(&self) -> (u32, u32) {
+    pub fn wins_losses(&self, filter: &SessionFilter) -> (u32, u32) {
         let mut wins = 0u32;
         let mut losses = 0u32;
-        for m in self.matches.values() {
+        for m in self
+            .matches
+            .values()
+            .filter(|m| filter.allows(classify_playlist(m.playlist_id)))
+        {
             if m.won {
                 wins += 1;
             } else {
@@ -362,14 +448,21 @@ impl SessionTracker {
         (wins, losses)
     }
 
-    pub fn total_matches(&self) -> usize {
-        self.matches.len()
+    pub fn total_matches(&self, filter: &SessionFilter) -> usize {
+        self.matches
+            .values()
+            .filter(|m| filter.allows(classify_playlist(m.playlist_id)))
+            .count()
     }
 
-    /// Returns the most recently played Competitive playlist this session along with
-    /// its latest MMR and cumulative session MMR delta.
-    pub fn last_playlist_summary(&self) -> Option<SessionPlaylistSummary> {
-        let latest = self.matches.values().max_by_key(|m| m.timestamp)?;
+    /// Returns the most recently played playlist matching `filter` this session along with
+    /// its latest MMR and cumulative session MMR delta (if available).
+    pub fn last_playlist_summary(&self, filter: &SessionFilter) -> Option<SessionPlaylistSummary> {
+        let latest = self
+            .matches
+            .values()
+            .filter(|m| filter.allows(classify_playlist(m.playlist_id)))
+            .max_by_key(|m| m.timestamp)?;
         let playlist_id = latest.playlist_id;
 
         let mut playlist_matches: Vec<&SessionMatchResult> = self
@@ -407,6 +500,7 @@ pub enum PsynetEvent {
     SyncFinished {
         downloaded: usize,
         skipped: usize,
+        saved_guids: Vec<String>,
         errors: Vec<String>,
     },
     RecentReplaysUpdated(Vec<SyncedReplayRecord>),
@@ -422,10 +516,11 @@ pub enum AppEvent {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SyncMode {
-    /// Wait briefly after a match ends (gives PsyNet time to finalize the replay) then fetch.
-    #[default]
+    /// Wait briefly after a match ends then fetch (note: PsyNet kicks the in-game session with
+    /// a "Duplicate Login" prompt if synced while Rocket League is open).
     AfterMatch,
-    /// Only sync once Rocket League closes (zero risk of the in-menu "reconnect to Epic" popup).
+    /// Only sync once Rocket League closes (recommended — zero "Duplicate Login" popups).
+    #[default]
     QuietOnGameExit,
 }
 
@@ -439,7 +534,8 @@ pub struct ReplayDestinations {
 impl Default for ReplayDestinations {
     fn default() -> Self {
         Self {
-            save_to_steam: true,
+            // Rocket League reads DemosEpic on both Steam and Epic; saving to both creates duplicates.
+            save_to_steam: false,
             save_to_epic: true,
         }
     }
@@ -481,11 +577,17 @@ fn default_hud_opacity_pct() -> u8 {
     88
 }
 
+fn default_hud_scale_pct() -> u8 {
+    100
+}
+
 /// Persistent user preferences stored in `%LOCALAPPDATA%\rl-overlay\settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub save_filter: AutoSaveFilter,
+    #[serde(default)]
+    pub session_filter: SessionFilter,
     pub sync_mode: SyncMode,
     pub destinations: ReplayDestinations,
     pub toggle_hotkey: ToggleHotkey,
@@ -493,6 +595,8 @@ pub struct AppSettings {
     pub hud_corner: HudCorner,
     #[serde(default = "default_hud_opacity_pct")]
     pub hud_opacity_pct: u8,
+    #[serde(default = "default_hud_scale_pct")]
+    pub hud_scale_pct: u8,
     #[serde(default = "default_true")]
     pub show_status_badge: bool,
     #[serde(default = "default_true")]
@@ -507,12 +611,14 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             save_filter: AutoSaveFilter::default(),
+            session_filter: SessionFilter::default(),
             sync_mode: SyncMode::default(),
             destinations: ReplayDestinations::default(),
             toggle_hotkey: ToggleHotkey::default(),
             scrim: ScrimSettings::default(),
             hud_corner: HudCorner::default(),
             hud_opacity_pct: default_hud_opacity_pct(),
+            hud_scale_pct: default_hud_scale_pct(),
             show_status_badge: true,
             show_toasts: true,
             show_session_hud: true,
@@ -622,6 +728,13 @@ mod tests {
                 other_online: false,
                 ..AutoSaveFilter::default()
             },
+            session_filter: SessionFilter {
+                competitive: true,
+                casual: true,
+                tournaments: false,
+                private_matches: true,
+                other_online: false,
+            },
             sync_mode: SyncMode::QuietOnGameExit,
             destinations: ReplayDestinations {
                 save_to_steam: false,
@@ -635,6 +748,7 @@ mod tests {
             },
             hud_corner: HudCorner::BottomLeft,
             hud_opacity_pct: 75,
+            hud_scale_pct: 120,
             show_status_badge: false,
             show_toasts: true,
             show_session_hud: true,
@@ -646,10 +760,13 @@ mod tests {
         assert_eq!(loaded, custom);
 
         // Partial/older settings JSON should cleanly fill defaults for missing fields.
-        fs::write(&path, r#"{"sync_mode":"QuietOnGameExit"}"#).unwrap();
+        fs::write(&path, r#"{"sync_mode":"AfterMatch"}"#).unwrap();
         let partial = AppSettings::load_or_default(&path);
-        assert_eq!(partial.sync_mode, SyncMode::QuietOnGameExit);
+        assert_eq!(partial.sync_mode, SyncMode::AfterMatch);
         assert!(partial.save_filter.competitive);
+        assert!(partial.session_filter.competitive);
+        assert!(!partial.session_filter.casual);
+        assert!(!partial.session_filter.private_matches);
         assert!(partial.show_status_badge);
         assert!(partial.show_toasts);
         assert!(partial.show_session_hud);
@@ -657,12 +774,15 @@ mod tests {
         assert!(!partial.scrim.enabled);
         assert_eq!(partial.hud_corner, HudCorner::TopLeft);
         assert_eq!(partial.hud_opacity_pct, 88);
+        assert_eq!(partial.hud_scale_pct, 100);
+        assert!(!partial.destinations.save_to_steam);
+        assert!(partial.destinations.save_to_epic);
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn session_tracker_counts_competitive_only_and_sums_mmr_delta() {
+    fn session_tracker_filters_by_mode_and_sums_mmr_delta() {
         let mut tracker = SessionTracker::with_start_timestamp(1_000);
 
         // Before session start -> ignored.
@@ -675,7 +795,17 @@ mod tests {
             prev_mmr: Some(1391.0),
         });
 
-        // Casual match -> ignored.
+        // Offline match -> always ignored.
+        tracker.record(SessionMatchResult {
+            match_guid: "OFF".into(),
+            playlist_id: 24,
+            timestamp: 1_050,
+            won: true,
+            mmr: None,
+            prev_mmr: None,
+        });
+
+        // Casual match during session.
         tracker.record(SessionMatchResult {
             match_guid: "CAS".into(),
             playlist_id: 2,
@@ -683,6 +813,16 @@ mod tests {
             won: true,
             mmr: Some(1500.0),
             prev_mmr: Some(1490.0),
+        });
+
+        // Private match during session.
+        tracker.record(SessionMatchResult {
+            match_guid: "PRIV".into(),
+            playlist_id: 6,
+            timestamp: 1_150,
+            won: true,
+            mmr: None,
+            prev_mmr: None,
         });
 
         // Two Ranked 2v2 matches during session.
@@ -703,12 +843,25 @@ mod tests {
             prev_mmr: Some(1410.0),
         });
 
-        assert_eq!(tracker.wins_losses(), (1, 1));
+        // Default filter: Ranked only -> 1W 1L.
+        let ranked_only = SessionFilter::default();
+        assert_eq!(tracker.wins_losses(&ranked_only), (1, 1));
+        assert_eq!(tracker.total_matches(&ranked_only), 2);
         let summary = tracker
-            .last_playlist_summary()
+            .last_playlist_summary(&ranked_only)
             .expect("should summarize 2v2");
         assert_eq!(summary.playlist_id, 11);
         assert_eq!(summary.current_mmr, Some(1402.0));
         assert!((summary.delta_mmr - 2.0).abs() < 1e-6);
+
+        // Adding Casual + Private dynamically updates W-L to 3W 1L!
+        let ranked_casual_private = SessionFilter {
+            competitive: true,
+            casual: true,
+            private_matches: true,
+            ..SessionFilter::default()
+        };
+        assert_eq!(tracker.wins_losses(&ranked_casual_private), (3, 1));
+        assert_eq!(tracker.total_matches(&ranked_casual_private), 4);
     }
 }

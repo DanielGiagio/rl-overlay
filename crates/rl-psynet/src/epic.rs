@@ -139,7 +139,7 @@ fn extract_session_result(
     primary_player_id: Option<&str>,
 ) -> Option<SessionMatchResult> {
     let playlist_id = entry.match_info.playlist as i32;
-    if classify_playlist(playlist_id) != PlaylistCategory::Competitive {
+    if classify_playlist(playlist_id) == PlaylistCategory::Offline {
         return None;
     }
 

@@ -15,10 +15,11 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use rl_core::{
     AppEvent, AppSettings, AuthStatus, AutoSaveFilter, HudCorner, MatchSnapshot, PendingReplay,
     PlaylistCategory, PsynetCommand, PsynetEvent, ReplayDestinations, SaveTriggerReason,
-    ScrimSettings, SessionMatchResult, SessionTracker, StatsEvent, SyncMode, SyncedReplayRecord,
-    TargetSpec, TargetState, ToggleHotkey, Win32Event, classify_playlist, playlist_label,
+    ScrimSettings, SessionFilter, SessionMatchResult, SessionTracker, StatsEvent, SyncMode,
+    SyncedReplayRecord, TargetSpec, TargetState, ToggleHotkey, Win32Event, classify_playlist,
+    playlist_label,
 };
-use rl_psynet::storage::{ReplayFolders, resolve_scrim_base_dir};
+use rl_psynet::storage::{ReplayFolders, normalize_guid, resolve_scrim_base_dir};
 use rl_stats::config::{self, StatsApiConfigStatus};
 use rl_win32::TrackerHandle;
 use tokio::sync::mpsc::UnboundedSender;
@@ -28,6 +29,10 @@ use widgets::{
 };
 
 const APP_TITLE: &str = "Deenoh's RL Overlay";
+const APP_ICON_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
+const APP_ICON_SIZE: u32 = 64;
+const TRAY_MENU_W: f32 = 720.0;
+const TRAY_MENU_H: f32 = 510.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MenuTab {
@@ -69,10 +74,23 @@ fn main() -> eframe::Result {
         .build()
         .expect("failed to build tokio runtime");
 
+    let (init_pos, init_size) = if is_mock {
+        ([100.0, 100.0], [1280.0, 720.0])
+    } else if let Some((w, h)) = rl_win32::primary_logical_screen_size() {
+        ([0.0, 0.0], [w, h])
+    } else {
+        ([100.0, 100.0], [1280.0, 720.0])
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 720.0])
-            .with_position([100.0, 100.0])
+            .with_inner_size(init_size)
+            .with_position(init_pos)
+            .with_icon(egui::IconData {
+                rgba: APP_ICON_RGBA.to_vec(),
+                width: APP_ICON_SIZE,
+                height: APP_ICON_SIZE,
+            })
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
@@ -86,6 +104,14 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             theme::apply_theme(&cc.egui_ctx);
+            let logo_texture = cc.egui_ctx.load_texture(
+                "deenoh_app_logo",
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [APP_ICON_SIZE as usize, APP_ICON_SIZE as usize],
+                    APP_ICON_RGBA,
+                ),
+                egui::TextureOptions::LINEAR,
+            );
             let overlay_hwnd = cc
                 .window_handle()
                 .ok()
@@ -112,10 +138,16 @@ fn main() -> eframe::Result {
             if !is_mock {
                 let stats_tx = tx.clone();
                 let stats_ctx = cc.egui_ctx.clone();
-                runtime.spawn(rl_stats::run_stats_listener(stats_port, move |event| {
-                    let _ = stats_tx.send(AppEvent::Stats(event));
-                    stats_ctx.request_repaint();
-                }));
+                let primary_id =
+                    rl_psynet::client::discover_primary_player_id(known_documents.as_deref());
+                runtime.spawn(rl_stats::run_stats_listener(
+                    stats_port,
+                    primary_id,
+                    move |event| {
+                        let _ = stats_tx.send(AppEvent::Stats(event));
+                        stats_ctx.request_repaint();
+                    },
+                ));
             }
 
             let (psynet_tx, psynet_rx) = tokio::sync::mpsc::unbounded_channel::<PsynetCommand>();
@@ -138,6 +170,7 @@ fn main() -> eframe::Result {
                 known_documents,
                 settings_path,
                 initial_settings,
+                logo_texture,
                 overlay_hwnd,
                 rx,
                 tracker,
@@ -187,7 +220,10 @@ struct ActiveMatch {
     guid: String,
     playlist_id: Option<i32>,
     arena: Option<String>,
+    /// Raw `(blue, orange)` scores from Rocket League.
     score: (i32, i32),
+    /// Local player's team (`Some(0)` = Blue, `Some(1)` = Orange).
+    my_team: Option<i32>,
     saw_update_state: bool,
     saw_live_gameplay: bool,
 }
@@ -199,6 +235,7 @@ impl ActiveMatch {
             playlist_id: None,
             arena: None,
             score: (0, 0),
+            my_team: None,
             saw_update_state: false,
             saw_live_gameplay: false,
         }
@@ -207,6 +244,15 @@ impl ActiveMatch {
     fn is_replay_playback(&self) -> bool {
         self.saw_update_state && !self.saw_live_gameplay
     }
+
+    /// Returns `(my_team_score, opponent_score)` when the player's team is known.
+    fn display_score(&self) -> (i32, i32) {
+        if self.my_team == Some(1) {
+            (self.score.1, self.score.0)
+        } else {
+            self.score
+        }
+    }
 }
 
 struct OverlayApp {
@@ -214,6 +260,7 @@ struct OverlayApp {
     is_mock: bool,
     known_documents: Option<PathBuf>,
     settings_path: PathBuf,
+    logo_texture: egui::TextureHandle,
     overlay_hwnd: isize,
     rx: Receiver<AppEvent>,
     tracker: TrackerHandle,
@@ -224,10 +271,13 @@ struct OverlayApp {
     last_applied_rect: Option<rl_core::TargetRect>,
     interactive: bool,
     opened_from_tray: bool,
+    in_tray_window_mode: bool,
+    keyboard_focus_active: bool,
     active_tab: MenuTab,
     toggle_hotkey: ToggleHotkey,
     hud_corner: HudCorner,
     hud_opacity_pct: u8,
+    hud_scale_pct: u8,
     start_with_windows: bool,
     startup_notice: Option<String>,
 
@@ -235,6 +285,7 @@ struct OverlayApp {
     config_notice: Option<String>,
     stats_connected: bool,
     save_filter: AutoSaveFilter,
+    session_filter: SessionFilter,
     active_match: Option<ActiveMatch>,
     locally_saved_guids: HashSet<String>,
     pending_replays: Vec<PendingReplay>,
@@ -264,6 +315,7 @@ impl OverlayApp {
         known_documents: Option<PathBuf>,
         settings_path: PathBuf,
         initial_settings: AppSettings,
+        logo_texture: egui::TextureHandle,
         overlay_hwnd: isize,
         rx: Receiver<AppEvent>,
         tracker: TrackerHandle,
@@ -277,6 +329,7 @@ impl OverlayApp {
             is_mock,
             known_documents,
             settings_path,
+            logo_texture,
             overlay_hwnd,
             rx,
             tracker,
@@ -286,16 +339,20 @@ impl OverlayApp {
             last_applied_rect: None,
             interactive: false,
             opened_from_tray: false,
+            in_tray_window_mode: false,
+            keyboard_focus_active: false,
             active_tab: MenuTab::Dashboard,
             toggle_hotkey: initial_settings.toggle_hotkey,
             hud_corner: initial_settings.hud_corner,
             hud_opacity_pct: initial_settings.hud_opacity_pct.clamp(50, 100),
+            hud_scale_pct: initial_settings.hud_scale_pct.clamp(70, 150),
             start_with_windows: rl_win32::is_start_with_windows_enabled(),
             startup_notice: None,
             stats_config,
             config_notice: None,
             stats_connected: is_mock,
             save_filter: initial_settings.save_filter,
+            session_filter: initial_settings.session_filter,
             active_match: None,
             locally_saved_guids: HashSet::new(),
             pending_replays: Vec::new(),
@@ -332,12 +389,14 @@ impl OverlayApp {
         let show_session_hud = self.widgets.get(2).map(|w| w.enabled()).unwrap_or(true);
         let snapshot = AppSettings {
             save_filter: self.save_filter.clone(),
+            session_filter: self.session_filter.clone(),
             sync_mode: self.sync_mode,
             destinations: self.destinations.clone(),
             toggle_hotkey: self.toggle_hotkey,
             scrim: self.scrim.clone(),
             hud_corner: self.hud_corner,
             hud_opacity_pct: self.hud_opacity_pct,
+            hud_scale_pct: self.hud_scale_pct,
             show_status_badge,
             show_toasts,
             show_session_hud,
@@ -383,20 +442,81 @@ impl OverlayApp {
         }
     }
 
-    fn set_interactive(&mut self, enabled: bool) {
+    fn set_interactive(&mut self, ctx: &egui::Context, enabled: bool) {
         if self.interactive == enabled {
             return;
         }
         self.interactive = enabled;
+        self.keyboard_focus_active = false;
+
         if !enabled {
+            let was_tray_mode = self.in_tray_window_mode;
             self.opened_from_tray = false;
+            self.in_tray_window_mode = false;
+            rl_win32::set_click_through_ex(self.overlay_hwnd, true, true);
+            if was_tray_mode {
+                rl_win32::set_always_on_top(self.overlay_hwnd, true);
+                self.last_applied_rect = None;
+                if let Some(state) = self.target_state {
+                    self.apply_target_rect(ctx, state.rect);
+                }
+            }
+            if !self.is_mock && !was_tray_mode {
+                self.tracker.focus_target();
+            }
+            return;
         }
-        rl_win32::set_click_through(self.overlay_hwnd, !enabled);
-        if enabled {
+
+        if self.in_tray_window_mode {
+            // Standalone compact window opened from tray: allow normal OS activation & multi-monitor dragging.
+            rl_win32::set_click_through_ex(self.overlay_hwnd, false, false);
             rl_win32::focus_window(self.overlay_hwnd);
-        } else if !self.is_mock {
-            self.tracker.focus_target();
+        } else {
+            // In-game F2 menu: keep WS_EX_NOACTIVATE so Rocket League retains foreground focus
+            // and never cuts off game audio!
+            rl_win32::set_click_through_ex(self.overlay_hwnd, false, true);
         }
+    }
+
+    fn apply_target_rect(&mut self, ctx: &egui::Context, rect: rl_core::TargetRect) {
+        if self.last_applied_rect == Some(rect) {
+            return;
+        }
+        self.last_applied_rect = Some(rect);
+        let scale = rect.dpi_scale.max(1.0);
+        let x = rect.x as f32 / scale;
+        let y = rect.y as f32 / scale;
+        let w = rect.width as f32 / scale;
+        let h = (rect.height as f32 / scale - 1.0).max(1.0);
+
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
+    }
+
+    fn enter_tray_window_mode(&mut self, ctx: &egui::Context) {
+        if self.in_tray_window_mode && self.interactive {
+            rl_win32::focus_window(self.overlay_hwnd);
+            return;
+        }
+        self.opened_from_tray = true;
+        self.in_tray_window_mode = true;
+        self.last_applied_rect = None;
+
+        let (x, y) = if let Some((sw, sh)) = rl_win32::primary_logical_screen_size() {
+            (
+                ((sw - TRAY_MENU_W) * 0.5).max(20.0),
+                ((sh - TRAY_MENU_H) * 0.5).max(20.0),
+            )
+        } else {
+            (180.0, 120.0)
+        };
+        rl_win32::set_always_on_top(self.overlay_hwnd, false);
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+            TRAY_MENU_W,
+            TRAY_MENU_H,
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+        self.set_interactive(ctx, true);
     }
 
     fn show_toast(
@@ -441,25 +561,29 @@ impl OverlayApp {
             .map(|a| format!(" • {a}"))
             .unwrap_or_default();
 
+        let display_score = m.display_score();
         self.show_toast(
             "REPLAY QUEUED FOR SAVE",
             format!(
                 "{mode}{arena_part} ({}-{}) — {}",
-                m.score.0,
-                m.score.1,
+                display_score.0,
+                display_score.1,
                 reason.label()
             ),
             theme::SKY,
         );
 
+        let guid_for_worker = m.guid.clone();
         self.pending_replays.push(PendingReplay {
             match_guid: m.guid,
             playlist_id: m.playlist_id,
             arena: m.arena,
-            score: m.score,
+            score: display_score,
             reason,
         });
-        let _ = self.psynet_tx.send(PsynetCommand::NotifyMatchQueued);
+        let _ = self
+            .psynet_tx
+            .send(PsynetCommand::NotifyMatchQueued(guid_for_worker));
     }
 
     fn compute_badge_state(&self) -> BadgeState {
@@ -483,12 +607,12 @@ impl OverlayApp {
                 }
                 return BadgeState::Recording {
                     mode_label: playlist_label(pid),
-                    score: m.score,
+                    score: m.display_score(),
                 };
             }
             return BadgeState::Recording {
                 mode_label: "Match".into(),
-                score: m.score,
+                score: m.display_score(),
             };
         }
 
@@ -533,6 +657,9 @@ impl OverlayApp {
                         active.arena = snap.arena;
                     }
                     active.score = snap.score;
+                    if snap.my_team.is_some() {
+                        active.my_team = snap.my_team;
+                    }
                     active.saw_update_state = true;
                     if !snap.is_replay {
                         active.saw_live_gameplay = true;
@@ -574,6 +701,27 @@ impl OverlayApp {
                     );
                     return;
                 }
+                // Update Session W/L live from the local Stats API (zero PsyNet login needed,
+                // so Quiet On Exit mode still gets real-time W/L updates across all online modes!).
+                if let Some(pid) = active.playlist_id
+                    && classify_playlist(pid) != PlaylistCategory::Offline
+                    && let Some(my_team) = active.my_team
+                    && (winner_team == 0 || winner_team == 1)
+                    && !active.guid.is_empty()
+                {
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    self.session_tracker.record(SessionMatchResult {
+                        match_guid: active.guid.clone(),
+                        playlist_id: pid,
+                        timestamp: ts,
+                        won: winner_team == my_team,
+                        mmr: None,
+                        prev_mmr: None,
+                    });
+                }
                 self.try_queue_match(active, SaveTriggerReason::MatchEnded);
             }
             StatsEvent::MatchDestroyed { match_guid } => {
@@ -606,12 +754,17 @@ impl OverlayApp {
             PsynetEvent::SyncFinished {
                 downloaded,
                 skipped,
+                saved_guids,
                 errors,
             } => {
                 self.is_syncing = false;
+                if !saved_guids.is_empty() {
+                    let saved_set: HashSet<String> = saved_guids.into_iter().collect();
+                    self.pending_replays
+                        .retain(|r| !saved_set.contains(&normalize_guid(&r.match_guid)));
+                }
                 if errors.is_empty() {
                     if downloaded > 0 {
-                        self.pending_replays.clear();
                         self.show_toast(
                             "REPLAYS SAVED TO DEMOS",
                             format!("Saved {downloaded} new replay(s) ({skipped} already saved)."),
@@ -647,6 +800,7 @@ impl OverlayApp {
             playlist_id: Some(playlist_id),
             arena: Some(arena.into()),
             score: (3, 2),
+            my_team: Some(0),
             is_replay,
         }));
     }
@@ -666,27 +820,15 @@ impl OverlayApp {
                     }
 
                     if let Some(state) = next {
-                        if self.last_applied_rect != Some(state.rect) {
-                            self.last_applied_rect = Some(state.rect);
-                            let scale = state.rect.dpi_scale.max(1.0);
-                            let x = state.rect.x as f32 / scale;
-                            let y = state.rect.y as f32 / scale;
-                            let w = state.rect.width as f32 / scale;
-                            let h = (state.rect.height as f32 / scale - 1.0).max(1.0);
-
-                            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
-                                egui::pos2(x, y),
-                            ));
-                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                                w, h,
-                            )));
+                        if !self.in_tray_window_mode {
+                            self.apply_target_rect(ctx, state.rect);
                         }
 
                         if !state.is_focused && self.interactive && !self.opened_from_tray {
-                            self.set_interactive(false);
+                            self.set_interactive(ctx, false);
                         }
                     } else if self.interactive && !self.opened_from_tray {
-                        self.set_interactive(false);
+                        self.set_interactive(ctx, false);
                     }
                 }
                 AppEvent::Win32(Win32Event::ToggleInteractive) => {
@@ -694,12 +836,21 @@ impl OverlayApp {
                         || self.opened_from_tray
                         || self.target_state.is_some_and(|s| s.is_focused);
                     if can_interact {
-                        self.set_interactive(!self.interactive);
+                        self.set_interactive(ctx, !self.interactive);
                     }
                 }
                 AppEvent::Win32(Win32Event::TrayOpenMenu) => {
-                    self.opened_from_tray = true;
-                    self.set_interactive(true);
+                    let rl_focused = self.target_state.is_some_and(|s| s.is_focused);
+                    if rl_focused && !self.is_mock {
+                        self.opened_from_tray = true;
+                        self.in_tray_window_mode = false;
+                        self.set_interactive(ctx, true);
+                    } else if !self.is_mock {
+                        self.enter_tray_window_mode(ctx);
+                    } else {
+                        self.opened_from_tray = true;
+                        self.set_interactive(ctx, true);
+                    }
                 }
                 AppEvent::Win32(Win32Event::TraySyncNow) => {
                     let _ = self.psynet_tx.send(PsynetCommand::SyncNow);
@@ -717,140 +868,295 @@ impl OverlayApp {
         }
     }
 
-    fn draw_interactive_menu(&mut self, ctx: &egui::Context) {
+    fn draw_interactive_menu(&mut self, root_ui: &mut egui::Ui) {
+        let ctx = root_ui.ctx().clone();
         let mut close_menu = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut quit_app = false;
+        let in_tray_mode = self.in_tray_window_mode;
 
-        // Compute responsive menu dimensions so it fits cleanly on 720p, 1080p, 1440p, 4K,
-        // and high-DPI Windows displays without clipping or squishing text.
-        let screen = ctx.content_rect().size();
-        let max_w = (screen.x - 40.0).max(480.0);
-        let max_h = (screen.y - 40.0).max(360.0);
-        let menu_w = (screen.x * 0.56).clamp(580.0, 740.0).min(max_w);
-        let menu_h = (screen.y * 0.68).clamp(420.0, 540.0).min(max_h);
-        let sidebar_w = (menu_w * 0.25).clamp(155.0, 185.0);
-        let content_w = (menu_w - sidebar_w - 1.0).max(360.0);
+        if in_tray_mode {
+            // Standalone tray window: fill the OS viewport with a 2px outer margin so all 4
+            // rounded corners and borders stay completely inside the client area.
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::BG_SHELL)
+                        .corner_radius(egui::CornerRadius::same(14))
+                        .outer_margin(egui::Margin::same(2))
+                        .inner_margin(egui::Margin::same(0))
+                        .stroke(egui::Stroke::new(1.0, theme::BORDER_SHELL)),
+                )
+                .show(root_ui, |ui| {
+                    let avail = ui.available_size();
+                    let menu_w = avail.x.max(320.0);
+                    let menu_h = avail.y.max(240.0);
+                    self.draw_menu_shell(ui, menu_w, menu_h, true, &mut close_menu, &mut quit_app);
+                });
+        } else {
+            let screen = ctx.content_rect().size();
+            let max_w = (screen.x - 40.0).max(480.0);
+            let max_h = (screen.y - 40.0).max(360.0);
+            let menu_w = (screen.x * 0.56).clamp(580.0, 740.0).min(max_w);
+            let menu_h = (screen.y * 0.68).clamp(420.0, 540.0).min(max_h);
+            let default_pos = egui::pos2(
+                ((screen.x - menu_w) * 0.5).max(8.0),
+                ((screen.y - menu_h) * 0.5).max(8.0),
+            );
 
-        egui::Area::new(egui::Id::unique("interactive_menu"))
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .constrain(true)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(theme::BG_SHELL)
-                    .corner_radius(egui::CornerRadius::same(14))
-                    .inner_margin(egui::Margin::same(0))
-                    .stroke(egui::Stroke::new(1.0, theme::BORDER_SHELL))
-                    .show(ui, |ui| {
-                        ui.set_min_size(egui::vec2(menu_w, menu_h));
-                        ui.set_max_size(egui::vec2(menu_w, menu_h));
-
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-
-                            // --- Left Sidebar (explicit top-down layout!) ---
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(sidebar_w, menu_h),
-                                egui::Layout::top_down(egui::Align::LEFT),
-                                |ui| {
-                                    egui::Frame::new()
-                                        .fill(theme::BG_SIDEBAR)
-                                        .corner_radius(egui::CornerRadius {
-                                            nw: 14,
-                                            sw: 14,
-                                            ne: 0,
-                                            se: 0,
-                                        })
-                                        .inner_margin(egui::Margin::same(14))
-                                        .show(ui, |ui| {
-                                            let inner_w = (sidebar_w - 28.0).max(120.0);
-                                            let inner_h = (menu_h - 28.0).max(300.0);
-                                            ui.set_min_size(egui::vec2(inner_w, inner_h));
-                                            ui.set_max_size(egui::vec2(inner_w, inner_h));
-                                            self.draw_sidebar(ui, &mut close_menu, &mut quit_app);
-                                        });
-                                },
-                            );
-
-                            // Subtle vertical divider between sidebar and page content
-                            let (div_rect, _) = ui
-                                .allocate_exact_size(egui::vec2(1.0, menu_h), egui::Sense::hover());
-                            ui.painter()
-                                .rect_filled(div_rect, 0.0, theme::BORDER_SUBTLE);
-
-                            // --- Right Content Area (explicit top-down layout!) ---
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(content_w, menu_h),
-                                egui::Layout::top_down(egui::Align::LEFT),
-                                |ui| {
-                                    egui::Frame::new()
-                                        .inner_margin(egui::Margin::same(18))
-                                        .show(ui, |ui| {
-                                            let inner_w = (content_w - 36.0).max(300.0);
-                                            let inner_h = (menu_h - 36.0).max(300.0);
-                                            ui.set_min_size(egui::vec2(inner_w, inner_h));
-                                            ui.set_max_size(egui::vec2(inner_w, inner_h));
-                                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
-
-                                            egui::ScrollArea::vertical()
-                                                .auto_shrink([false, false])
-                                                .show(ui, |ui| {
-                                                    ui.set_width(ui.available_width());
-                                                    match self.active_tab {
-                                                        MenuTab::Dashboard => {
-                                                            self.draw_dashboard_page(ui);
-                                                        }
-                                                        MenuTab::AutoSave => {
-                                                            self.draw_autosave_page(ui);
-                                                        }
-                                                        MenuTab::Hud => {
-                                                            self.draw_hud_page(ui);
-                                                        }
-                                                        MenuTab::Settings => {
-                                                            self.draw_settings_page(ui);
-                                                        }
-                                                        MenuTab::Dev => {
-                                                            self.draw_dev_page(ui);
-                                                        }
-                                                    }
-                                                });
-                                        });
-                                },
+            egui::Area::new(egui::Id::unique("interactive_menu"))
+                .default_pos(default_pos)
+                .movable(true)
+                .constrain(true)
+                .show(&ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(theme::BG_SHELL)
+                        .corner_radius(egui::CornerRadius::same(14))
+                        .inner_margin(egui::Margin::same(0))
+                        .stroke(egui::Stroke::new(1.0, theme::BORDER_SHELL))
+                        .show(ui, |ui| {
+                            ui.set_min_size(egui::vec2(menu_w, menu_h));
+                            ui.set_max_size(egui::vec2(menu_w, menu_h));
+                            self.draw_menu_shell(
+                                ui,
+                                menu_w,
+                                menu_h,
+                                false,
+                                &mut close_menu,
+                                &mut quit_app,
                             );
                         });
-                    });
-            });
+                });
+        }
+
+        // Allow keyboard focus ONLY when the user explicitly clicks into a TextEdit while in-game
+        // so normal clicking/toggling inside RL never steals focus or mutes game audio.
+        if !self.in_tray_window_mode && !self.is_mock && !close_menu && !quit_app {
+            let wants_kb = ctx.egui_wants_keyboard_input();
+            if wants_kb && !self.keyboard_focus_active {
+                self.keyboard_focus_active = true;
+                rl_win32::set_click_through_ex(self.overlay_hwnd, false, false);
+                rl_win32::focus_window(self.overlay_hwnd);
+            } else if !wants_kb && self.keyboard_focus_active {
+                self.keyboard_focus_active = false;
+                rl_win32::set_click_through_ex(self.overlay_hwnd, false, true);
+                self.tracker.focus_target();
+            }
+        }
 
         if quit_app {
             self.tracker.shutdown();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if close_menu {
-            self.set_interactive(false);
+            self.set_interactive(&ctx, false);
         }
     }
 
-    fn draw_sidebar(&mut self, ui: &mut egui::Ui, close_menu: &mut bool, quit_app: &mut bool) {
+    fn draw_menu_shell(
+        &mut self,
+        ui: &mut egui::Ui,
+        menu_w: f32,
+        menu_h: f32,
+        in_tray_mode: bool,
+        close_menu: &mut bool,
+        quit_app: &mut bool,
+    ) {
+        let ctx = ui.ctx().clone();
+        let sidebar_w = (menu_w * 0.25).clamp(155.0, 185.0);
+        let content_w = (menu_w - sidebar_w - 1.0).max(200.0);
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+
+            // --- Left Sidebar (explicit top-down layout!) ---
+            ui.allocate_ui_with_layout(
+                egui::vec2(sidebar_w, menu_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    egui::Frame::new()
+                        .fill(theme::BG_SIDEBAR)
+                        .corner_radius(egui::CornerRadius {
+                            nw: 14,
+                            sw: 14,
+                            ne: 0,
+                            se: 0,
+                        })
+                        .inner_margin(egui::Margin::same(14))
+                        .show(ui, |ui| {
+                            let inner_w = (sidebar_w - 28.0).max(120.0);
+                            let inner_h = (menu_h - 28.0).max(180.0);
+                            ui.set_min_size(egui::vec2(inner_w, inner_h));
+                            ui.set_max_size(egui::vec2(inner_w, inner_h));
+                            self.draw_sidebar(ui, in_tray_mode, close_menu, quit_app);
+                        });
+                },
+            );
+
+            // Subtle vertical divider between sidebar and page content
+            let (div_rect, _) =
+                ui.allocate_exact_size(egui::vec2(1.0, menu_h), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(div_rect, 0.0, theme::BORDER_SUBTLE);
+
+            // --- Right Content Area (explicit top-down layout!) ---
+            ui.allocate_ui_with_layout(
+                egui::vec2(content_w, menu_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin {
+                            left: 16,
+                            right: 16,
+                            top: 12,
+                            bottom: 14,
+                        })
+                        .show(ui, |ui| {
+                            let inner_w = (content_w - 32.0).max(160.0);
+                            let inner_h = (menu_h - 26.0).max(180.0);
+                            ui.set_min_size(egui::vec2(inner_w, inner_h));
+                            ui.set_max_size(egui::vec2(inner_w, inner_h));
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+
+                            // Slim top title bar (doubles as native multi-monitor drag handle in tray mode).
+                            let bar_h = 26.0;
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(inner_w, bar_h),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+                                    let x_btn = egui::Button::new(
+                                        egui::RichText::new("×")
+                                            .size(15.0)
+                                            .color(theme::TEXT_SECONDARY),
+                                    )
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .stroke(egui::Stroke::NONE)
+                                    .corner_radius(egui::CornerRadius::same(6))
+                                    .min_size(egui::vec2(26.0, bar_h));
+                                    if ui.add(x_btn).on_hover_text("Close menu").clicked() {
+                                        *close_menu = true;
+                                    }
+
+                                    let drag_w = ui.available_width().max(80.0);
+                                    let (bar_rect, bar_resp) = ui.allocate_exact_size(
+                                        egui::vec2(drag_w, bar_h),
+                                        if in_tray_mode {
+                                            egui::Sense::drag()
+                                        } else {
+                                            egui::Sense::hover()
+                                        },
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(bar_rect.left(), bar_rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        self.active_tab.label(),
+                                        egui::FontId::proportional(14.5),
+                                        theme::TEXT_PRIMARY,
+                                    );
+                                    if in_tray_mode {
+                                        let bar_resp =
+                                            bar_resp.on_hover_cursor(egui::CursorIcon::Grab);
+                                        if bar_resp.drag_started() {
+                                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                                        }
+                                    }
+                                },
+                            );
+
+                            let scroll_h = (inner_h - bar_h - 10.0).max(120.0);
+                            egui::ScrollArea::vertical()
+                                .max_width(inner_w)
+                                .max_height(scroll_h)
+                                .auto_shrink([false, false])
+                                .scroll_source(
+                                    egui::scroll_area::ScrollSource::MOUSE_WHEEL
+                                        | egui::scroll_area::ScrollSource::SCROLL_BAR,
+                                )
+                                .show(ui, |ui| {
+                                    let page_w = (inner_w - 18.0).max(150.0);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(page_w, 0.0),
+                                        egui::Layout::top_down(egui::Align::LEFT),
+                                        |ui| {
+                                            ui.set_max_width(page_w);
+                                            match self.active_tab {
+                                                MenuTab::Dashboard => {
+                                                    self.draw_dashboard_page(ui);
+                                                }
+                                                MenuTab::AutoSave => {
+                                                    self.draw_autosave_page(ui);
+                                                }
+                                                MenuTab::Hud => {
+                                                    self.draw_hud_page(ui);
+                                                }
+                                                MenuTab::Settings => {
+                                                    self.draw_settings_page(ui);
+                                                }
+                                                MenuTab::Dev => {
+                                                    self.draw_dev_page(ui);
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                        });
+                },
+            );
+        });
+    }
+
+    fn draw_sidebar(
+        &mut self,
+        ui: &mut egui::Ui,
+        in_tray_mode: bool,
+        close_menu: &mut bool,
+        quit_app: &mut bool,
+    ) {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
 
-        ui.label(
-            egui::RichText::new("DEENOH'S")
-                .size(11.0)
-                .strong()
-                .color(theme::SKY),
-        );
-        ui.label(
-            egui::RichText::new("RL Overlay")
-                .size(17.5)
-                .strong()
-                .color(theme::TEXT_PRIMARY),
-        );
+        let header = ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Image::new((self.logo_texture.id(), egui::vec2(30.0, 30.0)))
+                        .corner_radius(egui::CornerRadius::same(6)),
+                );
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.label(
+                        egui::RichText::new("DEENOH'S")
+                            .size(10.5)
+                            .strong()
+                            .color(theme::SKY),
+                    );
+                    ui.label(
+                        egui::RichText::new("RL Overlay")
+                            .size(15.5)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                });
+            });
 
-        ui.add_space(4.0);
-        let (chip_color, chip_text) = if self.stats_connected {
-            (theme::EMERALD, "Connected")
-        } else {
-            (theme::TEXT_MUTED, "Waiting for RL")
-        };
-        theme::status_chip(ui, chip_color, chip_text);
+            ui.add_space(4.0);
+            let (chip_color, chip_text) = if self.stats_connected {
+                (theme::EMERALD, "Connected")
+            } else {
+                (theme::TEXT_MUTED, "Waiting for RL")
+            };
+            theme::status_chip(ui, chip_color, chip_text);
+        });
+
+        if in_tray_mode {
+            let drag = ui
+                .interact(
+                    header.response.rect,
+                    egui::Id::unique("tray_sidebar_header_drag"),
+                    egui::Sense::drag(),
+                )
+                .on_hover_cursor(egui::CursorIcon::Grab);
+            if drag.drag_started() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+        }
 
         ui.add_space(12.0);
         ui.separator();
@@ -1063,7 +1369,10 @@ impl OverlayApp {
         // Session W/L & MMR Snapshot card
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
-                theme::section_heading(ui, "Current Session (Competitive)");
+                theme::section_heading(
+                    ui,
+                    &format!("Current Session ({})", self.session_filter.summary_label()),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Reset Session").clicked() {
                         self.session_tracker.reset();
@@ -1071,7 +1380,7 @@ impl OverlayApp {
                 });
             });
 
-            let (wins, losses) = self.session_tracker.wins_losses();
+            let (wins, losses) = self.session_tracker.wins_losses(&self.session_filter);
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(format!("{wins}W"))
@@ -1087,15 +1396,10 @@ impl OverlayApp {
                         .color(theme::CORAL),
                 );
 
-                if let Some(pl) = self.session_tracker.last_playlist_summary() {
-                    let delta = pl.delta_mmr.round() as i32;
-                    let (delta_str, delta_color) = if delta > 0 {
-                        (format!("+{delta}"), theme::EMERALD)
-                    } else if delta < 0 {
-                        (format!("{delta}"), theme::CORAL)
-                    } else {
-                        ("±0".to_string(), theme::TEXT_SECONDARY)
-                    };
+                if let Some(pl) = self
+                    .session_tracker
+                    .last_playlist_summary(&self.session_filter)
+                {
                     let mmr_str = pl
                         .current_mmr
                         .map(|m| format!(" {}", m.round() as i32))
@@ -1106,17 +1410,30 @@ impl OverlayApp {
                             .size(13.0)
                             .color(theme::TEXT_PRIMARY),
                     );
-                    ui.label(
-                        egui::RichText::new(format!("({delta_str})"))
-                            .size(13.0)
-                            .strong()
-                            .color(delta_color),
-                    );
+                    if pl.current_mmr.is_some() {
+                        let delta = pl.delta_mmr.round() as i32;
+                        let (delta_str, delta_color) = if delta > 0 {
+                            (format!("+{delta}"), theme::EMERALD)
+                        } else if delta < 0 {
+                            (format!("{delta}"), theme::CORAL)
+                        } else {
+                            ("±0".to_string(), theme::TEXT_SECONDARY)
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("({delta_str})"))
+                                .size(13.0)
+                                .strong()
+                                .color(delta_color),
+                        );
+                    }
                 } else {
                     ui.add_space(8.0);
-                    theme::muted_caption(ui, "No ranked matches recorded this session yet.");
+                    theme::muted_caption(ui, "No tracked matches recorded this session yet.");
                 }
             });
+
+            ui.add_space(4.0);
+            self.draw_session_filter_pills(ui);
         });
 
         // Recent Synced Replays card
@@ -1221,22 +1538,8 @@ impl OverlayApp {
             ui.horizontal(|ui| {
                 if theme::pill_toggle(
                     ui,
-                    self.sync_mode == SyncMode::AfterMatch,
-                    "After Match (15s)",
-                )
-                .clicked()
-                    && self.sync_mode != SyncMode::AfterMatch
-                {
-                    self.sync_mode = SyncMode::AfterMatch;
-                    let _ = self
-                        .psynet_tx
-                        .send(PsynetCommand::UpdateSyncMode(self.sync_mode));
-                    self.persist_settings();
-                }
-                if theme::pill_toggle(
-                    ui,
                     self.sync_mode == SyncMode::QuietOnGameExit,
-                    "Quiet (On Game Exit)",
+                    "Quiet on Exit (Recommended)",
                 )
                 .clicked()
                     && self.sync_mode != SyncMode::QuietOnGameExit
@@ -1247,37 +1550,56 @@ impl OverlayApp {
                         .send(PsynetCommand::UpdateSyncMode(self.sync_mode));
                     self.persist_settings();
                 }
+                if theme::pill_toggle(
+                    ui,
+                    self.sync_mode == SyncMode::AfterMatch,
+                    "After Match (20s)",
+                )
+                .clicked()
+                    && self.sync_mode != SyncMode::AfterMatch
+                {
+                    self.sync_mode = SyncMode::AfterMatch;
+                    let _ = self
+                        .psynet_tx
+                        .send(PsynetCommand::UpdateSyncMode(self.sync_mode));
+                    self.persist_settings();
+                }
             });
-            if self.sync_mode == SyncMode::QuietOnGameExit {
+            if self.sync_mode == SyncMode::AfterMatch {
                 ui.label(
                     egui::RichText::new(
-                        "Note: Live post-match MMR updates require After Match sync.",
+                        "Warning: Syncing while Rocket League is open triggers a 'Duplicate Login' prompt in-game (PsyNet allows one active session per account).",
                     )
                     .size(11.0)
                     .color(theme::AMBER),
+                );
+            } else {
+                theme::muted_caption(
+                    ui,
+                    "Syncs automatically after Rocket League closes (zero in-game reconnect popups). Live W-L still updates after each ranked match.",
                 );
             }
 
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let steam_tag = if self.folders.steam_demos.is_some() {
-                    "Steam (Demos)"
-                } else {
-                    "Steam (not found)"
-                };
                 let epic_tag = if self.folders.epic_demos.is_some() {
                     "Epic (DemosEpic)"
                 } else {
                     "Epic (not found)"
                 };
+                let steam_tag = if self.folders.steam_demos.is_some() {
+                    "Steam (Demos)"
+                } else {
+                    "Steam (not found)"
+                };
 
                 let mut dest_changed = false;
-                if theme::pill_toggle(ui, self.destinations.save_to_steam, steam_tag).clicked() {
-                    self.destinations.save_to_steam = !self.destinations.save_to_steam;
-                    dest_changed = true;
-                }
                 if theme::pill_toggle(ui, self.destinations.save_to_epic, epic_tag).clicked() {
                     self.destinations.save_to_epic = !self.destinations.save_to_epic;
+                    dest_changed = true;
+                }
+                if theme::pill_toggle(ui, self.destinations.save_to_steam, steam_tag).clicked() {
+                    self.destinations.save_to_steam = !self.destinations.save_to_steam;
                     dest_changed = true;
                 }
                 if dest_changed {
@@ -1287,6 +1609,10 @@ impl OverlayApp {
                     self.persist_settings();
                 }
             });
+            theme::muted_caption(
+                ui,
+                "Tip: Rocket League reads DemosEpic on both Steam and Epic. Enabling both creates duplicate replays in-game.",
+            );
         });
 
         // Esports / Scrim Mode card
@@ -1383,6 +1709,17 @@ impl OverlayApp {
                     hud_changed = true;
                 }
             });
+            ui.horizontal(|ui| {
+                ui.label("HUD scale:");
+                let mut scale = self.hud_scale_pct;
+                if ui
+                    .add(egui::Slider::new(&mut scale, 70..=150).suffix("%"))
+                    .changed()
+                {
+                    self.hud_scale_pct = scale;
+                    hud_changed = true;
+                }
+            });
 
             if hud_changed {
                 self.persist_settings();
@@ -1403,7 +1740,7 @@ impl OverlayApp {
             if ui
                 .checkbox(
                     &mut self.show_session_hud_at_zero,
-                    "Show session HUD before first ranked match",
+                    "Show session HUD before first match",
                 )
                 .changed()
             {
@@ -1413,6 +1750,48 @@ impl OverlayApp {
                 self.persist_settings();
             }
         });
+
+        // Session W-L Counter Modes card
+        theme::card(ui, |ui| {
+            theme::section_heading(ui, "Session W-L Counter Modes");
+            theme::muted_caption(
+                ui,
+                "Choose one or more game modes to include in the session Win-Loss counter.",
+            );
+            ui.add_space(4.0);
+            self.draw_session_filter_pills(ui);
+        });
+    }
+
+    fn draw_session_filter_pills(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            if theme::pill_toggle(ui, self.session_filter.competitive, "Ranked").clicked() {
+                self.session_filter.competitive = !self.session_filter.competitive;
+                changed = true;
+            }
+            if theme::pill_toggle(ui, self.session_filter.casual, "Casual").clicked() {
+                self.session_filter.casual = !self.session_filter.casual;
+                changed = true;
+            }
+            if theme::pill_toggle(ui, self.session_filter.tournaments, "Tournaments").clicked() {
+                self.session_filter.tournaments = !self.session_filter.tournaments;
+                changed = true;
+            }
+            if theme::pill_toggle(ui, self.session_filter.private_matches, "Private / Scrims")
+                .clicked()
+            {
+                self.session_filter.private_matches = !self.session_filter.private_matches;
+                changed = true;
+            }
+            if theme::pill_toggle(ui, self.session_filter.other_online, "Other Online").clicked() {
+                self.session_filter.other_online = !self.session_filter.other_online;
+                changed = true;
+            }
+        });
+        if changed {
+            self.persist_settings();
+        }
     }
 
     fn draw_settings_page(&mut self, ui: &mut egui::Ui) {
@@ -1627,15 +2006,17 @@ impl eframe::App for OverlayApp {
             return;
         }
 
-        if target_focused {
+        if target_focused && !self.in_tray_window_mode {
             let target_label = match &self.target_spec {
                 TargetSpec::RocketLeague => "Rocket League",
                 TargetSpec::WindowClass(c) => c.as_str(),
                 TargetSpec::Mock => "Mock Mode",
             };
             let badge_state = self.compute_badge_state();
-            let (wins, losses) = self.session_tracker.wins_losses();
-            let playlist_summary = self.session_tracker.last_playlist_summary();
+            let (wins, losses) = self.session_tracker.wins_losses(&self.session_filter);
+            let playlist_summary = self
+                .session_tracker
+                .last_playlist_summary(&self.session_filter);
             let session_hud = SessionHudData {
                 wins,
                 losses,
@@ -1656,6 +2037,7 @@ impl eframe::App for OverlayApp {
                 hotkey_label: self.toggle_hotkey.label(),
                 hud_corner: self.hud_corner,
                 hud_opacity_pct: self.hud_opacity_pct,
+                hud_scale_pct: self.hud_scale_pct,
                 hud_stack_offset: Cell::new(0.0),
                 badge_state: &badge_state,
                 session_hud: Some(&session_hud),
@@ -1670,7 +2052,7 @@ impl eframe::App for OverlayApp {
         }
 
         if self.interactive {
-            self.draw_interactive_menu(&ctx);
+            self.draw_interactive_menu(ui);
         }
     }
 }

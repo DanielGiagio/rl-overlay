@@ -7,9 +7,13 @@ use rl_core::{MatchSnapshot, StatsEvent};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
-use crate::parser::{JsonStreamSplitter, parse_frame};
+use crate::parser::{JsonStreamSplitter, parse_frame_with_player};
 
-pub async fn run_stats_listener(port: u16, on_event: impl Fn(StatsEvent) + Send + Sync + 'static) {
+pub async fn run_stats_listener(
+    port: u16,
+    local_player_id: Option<String>,
+    on_event: impl Fn(StatsEvent) + Send + Sync + 'static,
+) {
     let addr = format!("127.0.0.1:{port}");
     let mut read_buf = vec![0u8; 8192];
 
@@ -27,7 +31,9 @@ pub async fn run_stats_listener(port: u16, on_event: impl Fn(StatsEvent) + Send 
                     }
                     Ok(n) => {
                         for frame in splitter.push(&read_buf[..n]) {
-                            let Some(ev) = parse_frame(&frame) else {
+                            let Some(ev) =
+                                parse_frame_with_player(&frame, local_player_id.as_deref())
+                            else {
                                 continue;
                             };
                             match &ev {
