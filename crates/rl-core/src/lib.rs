@@ -101,7 +101,8 @@ pub fn playlist_label(id: i32) -> String {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AutoSaveFilter {
     pub competitive: bool,
     pub private_matches: bool,
@@ -204,6 +205,8 @@ pub enum PsynetCommand {
     SyncNow,
     UpdateDestinations(ReplayDestinations),
     UpdateSyncMode(SyncMode),
+    UpdateFilter(AutoSaveFilter),
+    MarkSavedLocally(String),
     NotifyMatchQueued,
     NotifyGameLaunched,
     NotifyGameExited,
@@ -237,6 +240,7 @@ pub enum SyncMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ReplayDestinations {
     pub save_to_steam: bool,
     pub save_to_epic: bool,
@@ -248,6 +252,62 @@ impl Default for ReplayDestinations {
             save_to_steam: true,
             save_to_epic: true,
         }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Persistent user preferences stored in `%LOCALAPPDATA%\rl-overlay\settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub save_filter: AutoSaveFilter,
+    pub sync_mode: SyncMode,
+    pub destinations: ReplayDestinations,
+    #[serde(default = "default_true")]
+    pub show_status_badge: bool,
+    #[serde(default = "default_true")]
+    pub show_toasts: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            save_filter: AutoSaveFilter::default(),
+            sync_mode: SyncMode::default(),
+            destinations: ReplayDestinations::default(),
+            show_status_badge: true,
+            show_toasts: true,
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn default_path() -> PathBuf {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("rl-overlay").join("settings.json")
+    }
+
+    pub fn load_or_default(path: &Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let part = path.with_extension("part");
+        fs::write(&part, json.as_bytes())?;
+        fs::rename(&part, path)?;
+        Ok(())
     }
 }
 
@@ -307,4 +367,45 @@ pub fn discover_tagame_dir(known_documents: Option<&Path>) -> Option<PathBuf> {
         .map(|(_, _, dir)| dir.clone());
 
     newest_with_log.or_else(|| existing.into_iter().next())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_settings_round_trip_and_partial_json_defaults() {
+        let dir = std::env::temp_dir().join(format!("rl_overlay_cfg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+
+        let custom = AppSettings {
+            save_filter: AutoSaveFilter {
+                casual: false,
+                other_online: false,
+                ..AutoSaveFilter::default()
+            },
+            sync_mode: SyncMode::QuietOnGameExit,
+            destinations: ReplayDestinations {
+                save_to_steam: false,
+                save_to_epic: true,
+            },
+            show_status_badge: false,
+            show_toasts: true,
+        };
+
+        custom.save(&path).expect("settings save should succeed");
+        let loaded = AppSettings::load_or_default(&path);
+        assert_eq!(loaded, custom);
+
+        // Partial/older settings JSON should cleanly fill defaults for missing fields.
+        fs::write(&path, r#"{"sync_mode":"QuietOnGameExit"}"#).unwrap();
+        let partial = AppSettings::load_or_default(&path);
+        assert_eq!(partial.sync_mode, SyncMode::QuietOnGameExit);
+        assert!(partial.save_filter.competitive);
+        assert!(partial.show_status_badge);
+        assert!(partial.show_toasts);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

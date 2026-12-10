@@ -62,12 +62,17 @@ pub enum PsynetError {
         game_version: String,
         source: BuildSource,
     },
+    LoginBanned(String),
     Other(String),
 }
 
 impl PsynetError {
     pub fn is_build_not_found(&self) -> bool {
         matches!(self, Self::BuildNotFound { .. })
+    }
+
+    pub fn is_login_banned(&self) -> bool {
+        matches!(self, Self::LoginBanned(_))
     }
 
     pub fn user_message(&self) -> String {
@@ -93,6 +98,10 @@ impl PsynetError {
             } => format!(
                 "Could not match Rocket League's live build ({feature_set}). Launch Rocket League once, then sync again."
             ),
+            Self::LoginBanned(_) => {
+                "PsyNet temporarily rate-limited logins (LoginBanned). Pausing sync for 10 minutes to cool down."
+                    .to_string()
+            }
             Self::Other(msg) => msg.clone(),
         }
     }
@@ -716,6 +725,9 @@ async fn post_auth(
                 game_version: build.game_version.clone(),
                 source: discovered.source.clone(),
             });
+        }
+        if err.kind.eq_ignore_ascii_case("LoginBanned") || err.message.contains("LoginBanned") {
+            return Err(PsynetError::LoginBanned(err.message));
         }
         return Err(PsynetError::Other(format!(
             "PsyNet error {} ({}): {}",

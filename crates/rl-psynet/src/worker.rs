@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rl_core::{AuthStatus, PsynetCommand, PsynetEvent, ReplayDestinations, SyncMode};
+use rl_core::{
+    AppSettings, AuthStatus, AutoSaveFilter, PsynetCommand, PsynetEvent, ReplayDestinations,
+    SyncMode,
+};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::Instant;
 
@@ -11,9 +14,19 @@ use crate::{build_http_client, epic, sync_replays};
 const AFTER_MATCH_DELAY: Duration = Duration::from_secs(15);
 const GAME_EXIT_DELAY: Duration = Duration::from_secs(3);
 const GAME_LAUNCH_RETRY_DELAY: Duration = Duration::from_secs(5);
+const LOGIN_BAN_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+const MIN_MANUAL_SYNC_GAP: Duration = Duration::from_secs(3);
+
+fn schedule_after_cooldown(desired: Instant, ban_until: Option<Instant>) -> Instant {
+    match ban_until {
+        Some(until) if until > desired => until,
+        _ => desired,
+    }
+}
 
 pub async fn run_psynet_worker(
     known_documents: Option<PathBuf>,
+    initial_settings: AppSettings,
     mut cmd_rx: UnboundedReceiver<PsynetCommand>,
     on_event: impl Fn(PsynetEvent) + Send + Sync + 'static,
 ) {
@@ -27,10 +40,13 @@ pub async fn run_psynet_worker(
 
     let mut folders = ReplayFolders::discover_with_documents(known_documents.as_deref());
     let mut index = ReplayIndex::load_or_default(ReplayIndex::default_path());
-    let mut destinations = ReplayDestinations::default();
-    let mut sync_mode = SyncMode::default();
+    let mut destinations = initial_settings.destinations;
+    let mut sync_mode = initial_settings.sync_mode;
+    let mut save_filter = initial_settings.save_filter;
     let mut has_pending_matches = false;
     let mut waiting_for_game_update = false;
+    let mut login_ban_until: Option<Instant> = None;
+    let mut last_sync_finished: Option<Instant> = None;
     let mut scheduled_sync: Option<Instant> = None;
 
     let initial_auth = epic::check_saved_login();
@@ -54,21 +70,38 @@ pub async fn run_psynet_worker(
                             scheduled_sync = None;
                         }
                     }
+                    PsynetCommand::UpdateFilter(next) => {
+                        save_filter = next;
+                    }
+                    PsynetCommand::MarkSavedLocally(guid) => {
+                        if !guid.is_empty() {
+                            let _ = index.mark_saved(&guid);
+                        }
+                    }
                     PsynetCommand::NotifyMatchQueued => {
                         has_pending_matches = true;
                         if is_signed_in && sync_mode == SyncMode::AfterMatch {
-                            scheduled_sync = Some(Instant::now() + AFTER_MATCH_DELAY);
+                            scheduled_sync = Some(schedule_after_cooldown(
+                                Instant::now() + AFTER_MATCH_DELAY,
+                                login_ban_until,
+                            ));
                         }
                     }
                     PsynetCommand::NotifyGameLaunched => {
                         folders = ReplayFolders::discover_with_documents(known_documents.as_deref());
                         if is_signed_in && waiting_for_game_update {
-                            scheduled_sync = Some(Instant::now() + GAME_LAUNCH_RETRY_DELAY);
+                            scheduled_sync = Some(schedule_after_cooldown(
+                                Instant::now() + GAME_LAUNCH_RETRY_DELAY,
+                                login_ban_until,
+                            ));
                         }
                     }
                     PsynetCommand::NotifyGameExited => {
                         if is_signed_in && (has_pending_matches || waiting_for_game_update) {
-                            scheduled_sync = Some(Instant::now() + GAME_EXIT_DELAY);
+                            scheduled_sync = Some(schedule_after_cooldown(
+                                Instant::now() + GAME_EXIT_DELAY,
+                                login_ban_until,
+                            ));
                         }
                     }
                     PsynetCommand::StartDeviceLogin => {
@@ -90,6 +123,8 @@ pub async fn run_psynet_worker(
                         let _ = epic::sign_out();
                         is_signed_in = false;
                         waiting_for_game_update = false;
+                        login_ban_until = None;
+                        last_sync_finished = None;
                         scheduled_sync = None;
                         on_event(PsynetEvent::AuthChanged(AuthStatus::SignedOut));
                     }
@@ -102,18 +137,50 @@ pub async fn run_psynet_worker(
                             });
                             continue;
                         }
+                        let now = Instant::now();
+                        if let Some(until) = login_ban_until {
+                            if now < until {
+                                let mins = (until - now).as_secs().div_ceil(60).max(1);
+                                on_event(PsynetEvent::SyncFinished {
+                                    downloaded: 0,
+                                    skipped: 0,
+                                    errors: vec![format!(
+                                        "PsyNet login cooldown active — try again in about {mins} min."
+                                    )],
+                                });
+                                continue;
+                            }
+                            login_ban_until = None;
+                        }
+                        if let Some(last) = last_sync_finished
+                            && now.saturating_duration_since(last) < MIN_MANUAL_SYNC_GAP
+                        {
+                            on_event(PsynetEvent::SyncFinished {
+                                downloaded: 0,
+                                skipped: 0,
+                                errors: vec![
+                                    "Just synced — wait a few seconds before syncing again.".into(),
+                                ],
+                            });
+                            continue;
+                        }
+
                         scheduled_sync = None;
                         execute_sync(
                             &client,
                             known_documents.as_deref(),
                             &folders,
                             &destinations,
+                            &save_filter,
                             &mut index,
                             &mut has_pending_matches,
                             &mut waiting_for_game_update,
+                            &mut login_ban_until,
+                            &mut scheduled_sync,
                             &*on_event,
                         )
                         .await;
+                        last_sync_finished = Some(Instant::now());
                     }
                 }
             }
@@ -125,17 +192,29 @@ pub async fn run_psynet_worker(
             } => {
                 scheduled_sync = None;
                 if is_signed_in {
+                    let now = Instant::now();
+                    if let Some(until) = login_ban_until {
+                        if now < until {
+                            scheduled_sync = Some(until);
+                            continue;
+                        }
+                        login_ban_until = None;
+                    }
                     execute_sync(
                         &client,
                         known_documents.as_deref(),
                         &folders,
                         &destinations,
+                        &save_filter,
                         &mut index,
                         &mut has_pending_matches,
                         &mut waiting_for_game_update,
+                        &mut login_ban_until,
+                        &mut scheduled_sync,
                         &*on_event,
                     )
                     .await;
+                    last_sync_finished = Some(Instant::now());
                 }
             }
         }
@@ -148,9 +227,12 @@ async fn execute_sync(
     known_documents: Option<&Path>,
     folders: &ReplayFolders,
     destinations: &ReplayDestinations,
+    save_filter: &AutoSaveFilter,
     index: &mut ReplayIndex,
     has_pending_matches: &mut bool,
     waiting_for_game_update: &mut bool,
+    login_ban_until: &mut Option<Instant>,
+    scheduled_sync: &mut Option<Instant>,
     on_event: &(dyn Fn(PsynetEvent) + Send + Sync),
 ) {
     on_event(PsynetEvent::SyncStarted);
@@ -159,7 +241,8 @@ async fn execute_sync(
     match epic::fetch_recent_matches(client, known_documents).await {
         Ok(matches) => {
             *waiting_for_game_update = false;
-            let summary = sync_replays(client, &matches, &targets, index).await;
+            *login_ban_until = None;
+            let summary = sync_replays(client, &matches, &targets, save_filter, index).await;
             if summary.failed.is_empty() {
                 *has_pending_matches = false;
             }
@@ -177,6 +260,12 @@ async fn execute_sync(
         Err(err) => {
             if err.is_build_not_found() {
                 *waiting_for_game_update = true;
+            } else if err.is_login_banned() {
+                let until = Instant::now() + LOGIN_BAN_COOLDOWN;
+                *login_ban_until = Some(until);
+                if *has_pending_matches {
+                    *scheduled_sync = Some(until);
+                }
             }
             on_event(PsynetEvent::SyncFinished {
                 downloaded: 0,

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use reqwest::Client;
+use rl_core::{AutoSaveFilter, PlaylistCategory, classify_playlist};
 use storage::{ReplayIndex, write_replay_to_targets};
 
 /// A match record returned by PsyNet's `Matches/GetMatchHistory v1`.
@@ -21,7 +22,36 @@ pub struct RemoteMatchReplay {
 pub struct SyncSummary {
     pub downloaded: usize,
     pub skipped_existing: usize,
+    pub skipped_filtered: usize,
     pub failed: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchSyncDecision {
+    Download,
+    SkipEmpty,
+    SkipAlreadySaved,
+    SkipFiltered,
+}
+
+pub fn decide_match_sync(
+    entry: &RemoteMatchReplay,
+    filter: &AutoSaveFilter,
+    index: &ReplayIndex,
+) -> MatchSyncDecision {
+    if entry.match_guid.is_empty() || entry.replay_url.is_empty() {
+        return MatchSyncDecision::SkipEmpty;
+    }
+    if index.is_saved(&entry.match_guid) {
+        return MatchSyncDecision::SkipAlreadySaved;
+    }
+    if let Some(pid) = entry.playlist_id {
+        let category = classify_playlist(pid);
+        if category == PlaylistCategory::Offline || !filter.allows(category) {
+            return MatchSyncDecision::SkipFiltered;
+        }
+    }
+    MatchSyncDecision::Download
 }
 
 pub fn build_http_client() -> Result<Client, String> {
@@ -51,11 +81,13 @@ pub async fn download_replay_bytes(client: &Client, url: &str) -> Result<Vec<u8>
     Ok(bytes.to_vec())
 }
 
-/// Downloads all unsaved matches from PsyNet history into the configured `Demos` / `DemosEpic` folders.
+/// Downloads all unsaved matches allowed by `filter` from PsyNet history into the configured
+/// `Demos` / `DemosEpic` folders.
 pub async fn sync_replays(
     client: &Client,
     matches: &[RemoteMatchReplay],
     targets: &[PathBuf],
+    filter: &AutoSaveFilter,
     index: &mut ReplayIndex,
 ) -> SyncSummary {
     let mut summary = SyncSummary::default();
@@ -69,12 +101,17 @@ pub async fn sync_replays(
     }
 
     for entry in matches {
-        if entry.match_guid.is_empty() || entry.replay_url.is_empty() {
-            continue;
-        }
-        if index.is_saved(&entry.match_guid) {
-            summary.skipped_existing += 1;
-            continue;
+        match decide_match_sync(entry, filter, index) {
+            MatchSyncDecision::SkipEmpty => continue,
+            MatchSyncDecision::SkipAlreadySaved => {
+                summary.skipped_existing += 1;
+                continue;
+            }
+            MatchSyncDecision::SkipFiltered => {
+                summary.skipped_filtered += 1;
+                continue;
+            }
+            MatchSyncDecision::Download => {}
         }
 
         match download_replay_bytes(client, &entry.replay_url).await {
@@ -101,4 +138,54 @@ pub async fn sync_replays(
     }
 
     summary
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn honors_auto_save_filter_and_saved_index() {
+        let dir = std::env::temp_dir().join(format!("rl_overlay_filter_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut index = ReplayIndex::load_or_default(dir.join("index.json"));
+        index.mark_saved("SAVED-1").unwrap();
+
+        let filter = AutoSaveFilter {
+            casual: false,
+            competitive: true,
+            ..AutoSaveFilter::default()
+        };
+
+        let ranked = RemoteMatchReplay {
+            match_guid: "RANKED-1".into(),
+            replay_url: "https://example.invalid/ranked.replay".into(),
+            playlist_id: Some(11),
+        };
+        let casual = RemoteMatchReplay {
+            match_guid: "CASUAL-1".into(),
+            replay_url: "https://example.invalid/casual.replay".into(),
+            playlist_id: Some(2),
+        };
+        let already_saved = RemoteMatchReplay {
+            match_guid: "saved-1".into(),
+            replay_url: "https://example.invalid/saved.replay".into(),
+            playlist_id: Some(11),
+        };
+
+        assert_eq!(
+            decide_match_sync(&ranked, &filter, &index),
+            MatchSyncDecision::Download
+        );
+        assert_eq!(
+            decide_match_sync(&casual, &filter, &index),
+            MatchSyncDecision::SkipFiltered
+        );
+        assert_eq!(
+            decide_match_sync(&already_saved, &filter, &index),
+            MatchSyncDecision::SkipAlreadySaved
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

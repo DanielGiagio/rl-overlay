@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use rl_core::{
-    AppEvent, AuthStatus, AutoSaveFilter, MatchSnapshot, PendingReplay, PlaylistCategory,
-    PsynetCommand, PsynetEvent, ReplayDestinations, SaveTriggerReason, StatsEvent, SyncMode,
-    TargetSpec, TargetState, Win32Event, classify_playlist, playlist_label,
+    AppEvent, AppSettings, AuthStatus, AutoSaveFilter, MatchSnapshot, PendingReplay,
+    PlaylistCategory, PsynetCommand, PsynetEvent, ReplayDestinations, SaveTriggerReason,
+    StatsEvent, SyncMode, TargetSpec, TargetState, Win32Event, classify_playlist, playlist_label,
 };
 use rl_psynet::storage::ReplayFolders;
 use rl_stats::config::{self, StatsApiConfigStatus};
@@ -25,6 +25,8 @@ fn main() -> eframe::Result {
     let target = parse_target_arg();
     let is_mock = target == TargetSpec::Mock;
     let known_documents = rl_win32::documents_dir();
+    let settings_path = AppSettings::default_path();
+    let initial_settings = AppSettings::load_or_default(&settings_path);
     let stats_config = config::inspect_config_with_documents(known_documents.as_deref());
     let stats_port = stats_config
         .as_ref()
@@ -87,6 +89,7 @@ fn main() -> eframe::Result {
             let psynet_ctx = cc.egui_ctx.clone();
             runtime.spawn(rl_psynet::worker::run_psynet_worker(
                 known_documents.clone(),
+                initial_settings.clone(),
                 psynet_rx,
                 move |event| {
                     let _ = psynet_event_tx.send(AppEvent::Psynet(event));
@@ -98,6 +101,8 @@ fn main() -> eframe::Result {
                 target,
                 is_mock,
                 known_documents,
+                settings_path,
+                initial_settings,
                 overlay_hwnd,
                 rx,
                 tracker,
@@ -165,6 +170,7 @@ struct OverlayApp {
     target_spec: TargetSpec,
     is_mock: bool,
     known_documents: Option<PathBuf>,
+    settings_path: PathBuf,
     overlay_hwnd: isize,
     rx: Receiver<AppEvent>,
     tracker: TrackerHandle,
@@ -201,6 +207,8 @@ impl OverlayApp {
         target_spec: TargetSpec,
         is_mock: bool,
         known_documents: Option<PathBuf>,
+        settings_path: PathBuf,
+        initial_settings: AppSettings,
         overlay_hwnd: isize,
         rx: Receiver<AppEvent>,
         tracker: TrackerHandle,
@@ -213,6 +221,7 @@ impl OverlayApp {
             target_spec,
             is_mock,
             known_documents,
+            settings_path,
             overlay_hwnd,
             rx,
             tracker,
@@ -224,22 +233,49 @@ impl OverlayApp {
             stats_config,
             config_notice: None,
             stats_connected: is_mock,
-            save_filter: AutoSaveFilter::default(),
+            save_filter: initial_settings.save_filter,
             active_match: None,
             locally_saved_guids: HashSet::new(),
             pending_replays: Vec::new(),
             active_toast: None,
             mock_match_counter: 1,
             auth_status: AuthStatus::SignedOut,
-            sync_mode: SyncMode::default(),
-            destinations: ReplayDestinations::default(),
+            sync_mode: initial_settings.sync_mode,
+            destinations: initial_settings.destinations,
             folders,
             is_syncing: false,
             last_sync_status: None,
             widgets: vec![
-                Box::new(StatusBadgeWidget::default()),
-                Box::new(ToastWidget::default()),
+                Box::new(StatusBadgeWidget {
+                    enabled: initial_settings.show_status_badge,
+                }),
+                Box::new(ToastWidget {
+                    enabled: initial_settings.show_toasts,
+                }),
             ],
+        }
+    }
+
+    fn persist_settings(&self) {
+        let show_status_badge = self
+            .widgets
+            .first()
+            .map(|w| w.enabled())
+            .unwrap_or(true);
+        let show_toasts = self
+            .widgets
+            .get(1)
+            .map(|w| w.enabled())
+            .unwrap_or(true);
+        let snapshot = AppSettings {
+            save_filter: self.save_filter.clone(),
+            sync_mode: self.sync_mode,
+            destinations: self.destinations.clone(),
+            show_status_badge,
+            show_toasts,
+        };
+        if let Err(err) = snapshot.save(&self.settings_path) {
+            eprintln!("[rl-app] failed to save settings: {err}");
         }
     }
 
@@ -401,6 +437,9 @@ impl OverlayApp {
                 file_name,
             } => {
                 if !match_guid.is_empty() {
+                    let _ = self
+                        .psynet_tx
+                        .send(PsynetCommand::MarkSavedLocally(match_guid.clone()));
                     self.locally_saved_guids.insert(match_guid);
                 }
                 let detail = if file_name.is_empty() {
@@ -697,6 +736,7 @@ impl OverlayApp {
                                     let _ = self
                                         .psynet_tx
                                         .send(PsynetCommand::UpdateSyncMode(self.sync_mode));
+                                    self.persist_settings();
                                 }
                             });
 
@@ -724,6 +764,7 @@ impl OverlayApp {
                                             self.destinations.clone(),
                                         ),
                                     );
+                                    self.persist_settings();
                                 }
                             });
 
@@ -808,20 +849,39 @@ impl OverlayApp {
                                     .color(egui::Color32::from_rgb(200, 200, 210)),
                             );
                             ui.add_space(4.0);
+                            let mut filter_changed = false;
                             ui.horizontal_wrapped(|ui| {
-                                ui.checkbox(&mut self.save_filter.competitive, "Competitive");
-                                ui.checkbox(
-                                    &mut self.save_filter.private_matches,
-                                    "Private Matches",
-                                );
-                                ui.checkbox(&mut self.save_filter.tournaments, "Tournaments");
-                                ui.checkbox(&mut self.save_filter.casual, "Casual");
-                                ui.checkbox(&mut self.save_filter.other_online, "Other / LTMs");
+                                filter_changed |= ui
+                                    .checkbox(&mut self.save_filter.competitive, "Competitive")
+                                    .changed();
+                                filter_changed |= ui
+                                    .checkbox(
+                                        &mut self.save_filter.private_matches,
+                                        "Private Matches",
+                                    )
+                                    .changed();
+                                filter_changed |= ui
+                                    .checkbox(&mut self.save_filter.tournaments, "Tournaments")
+                                    .changed();
+                                filter_changed |= ui
+                                    .checkbox(&mut self.save_filter.casual, "Casual")
+                                    .changed();
+                                filter_changed |= ui
+                                    .checkbox(&mut self.save_filter.other_online, "Other / LTMs")
+                                    .changed();
                             });
-                            ui.checkbox(
-                                &mut self.save_filter.skip_no_contest,
-                                "Skip cancelled / no-contest matches",
-                            );
+                            filter_changed |= ui
+                                .checkbox(
+                                    &mut self.save_filter.skip_no_contest,
+                                    "Skip cancelled / no-contest matches",
+                                )
+                                .changed();
+                            if filter_changed {
+                                let _ = self
+                                    .psynet_tx
+                                    .send(PsynetCommand::UpdateFilter(self.save_filter.clone()));
+                                self.persist_settings();
+                            }
 
                             // --- Queued Replays ---
                             ui.add_space(10.0);
@@ -929,11 +989,16 @@ impl OverlayApp {
                             );
                             ui.add_space(4.0);
 
+                            let mut widgets_changed = false;
                             for widget in &mut self.widgets {
                                 let mut enabled = widget.enabled();
                                 if ui.checkbox(&mut enabled, widget.id()).changed() {
                                     widget.set_enabled(enabled);
+                                    widgets_changed = true;
                                 }
+                            }
+                            if widgets_changed {
+                                self.persist_settings();
                             }
                         });
 
