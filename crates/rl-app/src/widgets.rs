@@ -20,6 +20,7 @@ pub enum BadgeState {
 
 pub struct WidgetContext<'a> {
     pub target_label: &'a str,
+    pub hotkey_label: &'a str,
     pub badge_state: &'a BadgeState,
     pub active_toast: Option<&'a ToastMessage>,
 }
@@ -55,22 +56,23 @@ impl OverlayWidget for StatusBadgeWidget {
     }
 
     fn draw(&mut self, ctx: &egui::Context, state: &WidgetContext<'_>) {
+        let hk = state.hotkey_label;
         let (dot_color, title, subtitle) = match state.badge_state {
             BadgeState::Recording { mode_label, score } => (
                 egui::Color32::from_rgb(65, 210, 115),
                 format!("{}  •  TRACKING", mode_label.to_uppercase()),
-                format!("Score {}-{}  •  F2 for menu", score.0, score.1),
+                format!("Score {}-{}  •  {hk} for menu", score.0, score.1),
             ),
             BadgeState::IgnoredSession { reason } => (
                 egui::Color32::from_rgb(150, 150, 165),
                 "AUTO-REPLAY PAUSED".to_string(),
-                format!("{reason}  •  F2 for menu"),
+                format!("{reason}  •  {hk} for menu"),
             ),
             BadgeState::Armed { queued_count } => {
                 let sub = if *queued_count > 0 {
-                    format!("{queued_count} queued  •  F2 for menu")
+                    format!("{queued_count} queued  •  {hk} for menu")
                 } else {
-                    "Waiting for match  •  F2 for menu".to_string()
+                    format!("Waiting for match  •  {hk} for menu")
                 };
                 (
                     egui::Color32::from_rgb(225, 55, 55),
@@ -81,7 +83,7 @@ impl OverlayWidget for StatusBadgeWidget {
             BadgeState::Offline => (
                 egui::Color32::from_rgb(130, 130, 145),
                 "STATS API OFFLINE".to_string(),
-                format!("{}  •  Press F2 to configure", state.target_label),
+                format!("{}  •  Press {hk} to configure", state.target_label),
             ),
         };
 

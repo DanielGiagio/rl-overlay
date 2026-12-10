@@ -2,35 +2,61 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
-use rl_core::{TargetRect, TargetSpec, TargetState, Win32Event};
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use rl_core::{TargetRect, TargetSpec, TargetState, ToggleHotkey, Win32Event};
+use windows::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, ClientToScreen, GetStockObject};
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RegCloseKey, RegDeleteValueW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_F2,
+use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
+use windows::Win32::UI::Shell::{
+    FOLDERID_Documents, KF_FLAG_DEFAULT, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NOTIFYICONDATAW, SHGetKnownFolderPath, Shell_NotifyIconW,
 };
-use windows::Win32::UI::Shell::{FOLDERID_Documents, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, FindWindowW, GCLP_HBRBACKGROUND, GWL_EXSTYLE, GetClientRect,
-    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic,
-    IsWindow, KillTimer, MSG, SetClassLongPtrW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_HOTKEY, WM_TIMER, WS_EX_LAYERED,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId,
+    IDI_APPLICATION, IsIconic, IsWindow, KillTimer, LoadIconW, MF_SEPARATOR, MF_STRING, MSG,
+    PostMessageW, PostThreadMessageW, RegisterClassW, SetClassLongPtrW, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_TRANSPARENT,
 };
 use windows::core::PCWSTR;
 
 const HOTKEY_TOGGLE_ID: i32 = 1;
 const OBJID_WINDOW_ID: i32 = 0;
+const TRAY_ICON_ID: u32 = 1;
+const WM_APP_TRAY: u32 = WM_APP + 1;
+const WM_APP_SET_HOTKEY: u32 = WM_APP + 2;
 
-/// Handle returned to the app so it can snap focus back to the game when closing the F2 menu.
+const IDM_OPEN_MENU: usize = 1001;
+const IDM_SYNC_NOW: usize = 1002;
+const IDM_OPEN_FOLDER: usize = 1003;
+const IDM_QUIT: usize = 1004;
+
+const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE_NAME: &str = "RLOverlay";
+
+/// Handle returned to the app so it can snap focus back to the game, rebind the hotkey live,
+/// and cleanly tear down the tray icon on exit.
 #[derive(Clone)]
 pub struct TrackerHandle {
     target_hwnd: Arc<AtomicIsize>,
+    thread_id: Arc<AtomicU32>,
 }
 
 impl TrackerHandle {
@@ -42,6 +68,29 @@ impl TrackerHandle {
                 if IsWindow(Some(hwnd)).as_bool() {
                     let _ = SetForegroundWindow(hwnd);
                 }
+            }
+        }
+    }
+
+    pub fn set_hotkey(&self, hotkey: ToggleHotkey) {
+        let tid = self.thread_id.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(
+                    tid,
+                    WM_APP_SET_HOTKEY,
+                    WPARAM(hotkey.vk_code() as usize),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
+    pub fn shutdown(&self) {
+        let tid = self.thread_id.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
             }
         }
     }
@@ -61,24 +110,45 @@ thread_local! {
 
 pub fn spawn_tracker(
     target: TargetSpec,
+    initial_hotkey: ToggleHotkey,
     on_event: impl Fn(Win32Event) + Send + 'static,
 ) -> TrackerHandle {
     let shared_hwnd = Arc::new(AtomicIsize::new(0));
+    let thread_id = Arc::new(AtomicU32::new(0));
     let handle = TrackerHandle {
         target_hwnd: Arc::clone(&shared_hwnd),
+        thread_id: Arc::clone(&thread_id),
     };
 
     std::thread::Builder::new()
         .name("rl-win32-tracker".into())
-        .spawn(move || run_message_loop(target, shared_hwnd, Box::new(on_event)))
+        .spawn(move || {
+            run_message_loop(
+                target,
+                initial_hotkey,
+                shared_hwnd,
+                thread_id,
+                Box::new(on_event),
+            )
+        })
         .expect("failed to spawn Win32 tracker thread");
 
     handle
 }
 
+fn emit_event(event: Win32Event) {
+    TRACKER.with(|cell| {
+        if let Some(state) = cell.borrow().as_ref() {
+            (state.on_event)(event);
+        }
+    });
+}
+
 fn run_message_loop(
     target: TargetSpec,
+    initial_hotkey: ToggleHotkey,
     shared_hwnd: Arc<AtomicIsize>,
+    shared_thread_id: Arc<AtomicU32>,
     on_event: Box<dyn Fn(Win32Event) + Send>,
 ) {
     let class_wide = target.class_name().map(to_wide_null);
@@ -94,9 +164,22 @@ fn run_message_loop(
     });
 
     unsafe {
-        if let Err(err) = RegisterHotKey(None, HOTKEY_TOGGLE_ID, MOD_NOREPEAT, VK_F2.0 as u32) {
-            eprintln!("Warning: could not register F2 hotkey: {err}");
+        shared_thread_id.store(GetCurrentThreadId(), Ordering::Release);
+
+        if let Err(err) = RegisterHotKey(
+            None,
+            HOTKEY_TOGGLE_ID,
+            MOD_NOREPEAT,
+            initial_hotkey.vk_code(),
+        ) {
+            eprintln!(
+                "Warning: could not register {} hotkey: {err}",
+                initial_hotkey.label()
+            );
         }
+
+        let tray_hwnd = create_tray_window();
+        let tray_nid = tray_hwnd.and_then(|hwnd| add_tray_icon(hwnd));
 
         let mut hooks = Vec::new();
         let mut timer_id = 0usize;
@@ -143,17 +226,29 @@ fn run_message_loop(
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             match msg.message {
                 WM_HOTKEY if msg.wParam.0 as i32 == HOTKEY_TOGGLE_ID => {
-                    TRACKER.with(|cell| {
-                        if let Some(state) = cell.borrow().as_ref() {
-                            (state.on_event)(Win32Event::ToggleInteractive);
-                        }
-                    });
+                    emit_event(Win32Event::ToggleInteractive);
                 }
-                WM_TIMER => refresh_target(),
-                _ => {}
+                WM_APP_SET_HOTKEY => {
+                    let new_vk = msg.wParam.0 as u32;
+                    let _ = UnregisterHotKey(None, HOTKEY_TOGGLE_ID);
+                    if let Err(err) = RegisterHotKey(None, HOTKEY_TOGGLE_ID, MOD_NOREPEAT, new_vk) {
+                        eprintln!("Warning: could not rebind hotkey (vk 0x{new_vk:X}): {err}");
+                    }
+                }
+                WM_TIMER if msg.hwnd.is_invalid() => refresh_target(),
+                _ => {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
         }
 
+        if let Some(nid) = tray_nid {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+        if let Some(hwnd) = tray_hwnd {
+            let _ = DestroyWindow(hwnd);
+        }
         if timer_id != 0 {
             let _ = KillTimer(None, timer_id);
         }
@@ -163,6 +258,129 @@ fn run_message_loop(
             }
         }
         let _ = UnregisterHotKey(None, HOTKEY_TOGGLE_ID);
+    }
+}
+
+unsafe fn create_tray_window() -> Option<HWND> {
+    let class_name = to_wide_null("RLOverlayTrayWindow");
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(tray_wnd_proc),
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+    };
+    unsafe {
+        let _ = RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR::null(),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            None,
+            None,
+        )
+        .ok()?;
+        (!hwnd.is_invalid()).then_some(hwnd)
+    }
+}
+
+unsafe fn add_tray_icon(hwnd: HWND) -> Option<NOTIFYICONDATAW> {
+    let mut tip = [0u16; 128];
+    for (dst, src) in tip
+        .iter_mut()
+        .zip("RL Replay Overlay".encode_utf16().chain(std::iter::once(0)))
+    {
+        *dst = src;
+    }
+
+    let icon = unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() };
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_APP_TRAY,
+        hIcon: icon,
+        szTip: tip,
+        ..Default::default()
+    };
+
+    unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool().then_some(nid) }
+}
+
+unsafe fn show_tray_context_menu(hwnd: HWND) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+
+        let open_label = to_wide_null("Open Controls");
+        let sync_label = to_wide_null("Sync Replays Now");
+        let folder_label = to_wide_null("Open Replays Folder");
+        let quit_label = to_wide_null("Quit RL Overlay");
+
+        let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_MENU, PCWSTR(open_label.as_ptr()));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_SYNC_NOW, PCWSTR(sync_label.as_ptr()));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            IDM_OPEN_FOLDER,
+            PCWSTR(folder_label.as_ptr()),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, IDM_QUIT, PCWSTR(quit_label.as_ptr()));
+
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            let _ = SetForegroundWindow(hwnd);
+            let _ = TrackPopupMenu(
+                menu,
+                TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN,
+                pt.x,
+                pt.y,
+                None,
+                hwnd,
+                None,
+            );
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        }
+
+        let _ = DestroyMenu(menu);
+    }
+}
+
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_APP_TRAY => {
+            let mouse_msg = (lparam.0 & 0xFFFF) as u32;
+            match mouse_msg {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => emit_event(Win32Event::TrayOpenMenu),
+                WM_RBUTTONUP | WM_CONTEXTMENU => unsafe { show_tray_context_menu(hwnd) },
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            match wparam.0 & 0xFFFF {
+                IDM_OPEN_MENU => emit_event(Win32Event::TrayOpenMenu),
+                IDM_SYNC_NOW => emit_event(Win32Event::TraySyncNow),
+                IDM_OPEN_FOLDER => emit_event(Win32Event::TrayOpenReplaysFolder),
+                IDM_QUIT => emit_event(Win32Event::TrayQuit),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 
@@ -255,7 +473,7 @@ fn query_target_state(hwnd: HWND) -> Option<TargetState> {
         let dpi = GetDpiForWindow(hwnd);
         let dpi_scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
 
-        // Keep overlay visible when either the game OR our own overlay (F2 menu) is focused
+        // Keep overlay visible when either the game OR our own overlay menu is focused
         let fg = GetForegroundWindow();
         let mut fg_pid = 0u32;
         GetWindowThreadProcessId(fg, Some(&mut fg_pid));
@@ -330,5 +548,76 @@ pub fn documents_dir() -> Option<PathBuf> {
         let path = raw.to_string().ok().map(PathBuf::from);
         CoTaskMemFree(Some(raw.0 as *const c_void));
         path.filter(|p| !p.as_os_str().is_empty())
+    }
+}
+
+/// Checks whether `RLOverlay` is registered under `HKCU\...\Run`.
+pub fn is_start_with_windows_enabled() -> bool {
+    let subkey = to_wide_null(RUN_SUBKEY);
+    let value_name = to_wide_null(RUN_VALUE_NAME);
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let exists = RegQueryValueExW(
+            hkey,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        exists
+    }
+}
+
+/// Registers or removes the current executable under `HKCU\...\Run` so the overlay can
+/// start automatically with Windows.
+pub fn set_start_with_windows(enabled: bool) -> Result<(), String> {
+    let subkey = to_wide_null(RUN_SUBKEY);
+    let value_name = to_wide_null(RUN_VALUE_NAME);
+    unsafe {
+        let mut hkey = HKEY::default();
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_WRITE,
+            &mut hkey,
+        )
+        .ok()
+        .map_err(|e| format!("failed to open Windows startup key: {e}"))?;
+
+        let result = if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("failed to resolve current exe path: {e}"))?;
+            let command = format!("\"{}\"", exe.display());
+            let wide = to_wide_null(&command);
+            let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+            RegSetValueExW(hkey, PCWSTR(value_name.as_ptr()), Some(0), REG_SZ, Some(bytes))
+                .ok()
+                .map_err(|e| format!("failed to enable startup entry: {e}"))
+        } else {
+            let err = RegDeleteValueW(hkey, PCWSTR(value_name.as_ptr()));
+            if err.is_ok() || err == ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                Err(format!("failed to remove startup entry: {:?}", err))
+            }
+        };
+
+        let _ = RegCloseKey(hkey);
+        result
     }
 }

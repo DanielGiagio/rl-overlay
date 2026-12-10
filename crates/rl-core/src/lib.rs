@@ -40,6 +40,55 @@ pub struct TargetState {
 pub enum Win32Event {
     TargetChanged(Option<TargetState>),
     ToggleInteractive,
+    TrayOpenMenu,
+    TraySyncNow,
+    TrayOpenReplaysFolder,
+    TrayQuit,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToggleHotkey {
+    #[default]
+    F2,
+    F3,
+    F6,
+    F8,
+    F9,
+    Insert,
+}
+
+impl ToggleHotkey {
+    pub const ALL: [Self; 6] = [
+        Self::F2,
+        Self::F3,
+        Self::F6,
+        Self::F8,
+        Self::F9,
+        Self::Insert,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::F2 => "F2",
+            Self::F3 => "F3",
+            Self::F6 => "F6",
+            Self::F8 => "F8",
+            Self::F9 => "F9",
+            Self::Insert => "Insert",
+        }
+    }
+
+    /// Windows virtual-key code (`VK_*`) for `RegisterHotKey`.
+    pub fn vk_code(self) -> u32 {
+        match self {
+            Self::F2 => 0x71,
+            Self::F3 => 0x72,
+            Self::F6 => 0x75,
+            Self::F8 => 0x77,
+            Self::F9 => 0x78,
+            Self::Insert => 0x2D,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,6 +261,15 @@ pub enum PsynetCommand {
     NotifyGameExited,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncedReplayRecord {
+    pub match_guid: String,
+    pub playlist_id: Option<i32>,
+    pub map_name: String,
+    pub score: (i32, i32),
+    pub timestamp: i64,
+}
+
 #[derive(Debug, Clone)]
 pub enum PsynetEvent {
     AuthChanged(AuthStatus),
@@ -221,6 +279,7 @@ pub enum PsynetEvent {
         skipped: usize,
         errors: Vec<String>,
     },
+    RecentReplaysUpdated(Vec<SyncedReplayRecord>),
 }
 
 #[derive(Debug, Clone)]
@@ -266,6 +325,7 @@ pub struct AppSettings {
     pub save_filter: AutoSaveFilter,
     pub sync_mode: SyncMode,
     pub destinations: ReplayDestinations,
+    pub toggle_hotkey: ToggleHotkey,
     #[serde(default = "default_true")]
     pub show_status_badge: bool,
     #[serde(default = "default_true")]
@@ -278,6 +338,7 @@ impl Default for AppSettings {
             save_filter: AutoSaveFilter::default(),
             sync_mode: SyncMode::default(),
             destinations: ReplayDestinations::default(),
+            toggle_hotkey: ToggleHotkey::default(),
             show_status_badge: true,
             show_toasts: true,
         }
@@ -390,6 +451,7 @@ mod tests {
                 save_to_steam: false,
                 save_to_epic: true,
             },
+            toggle_hotkey: ToggleHotkey::F8,
             show_status_badge: false,
             show_toasts: true,
         };

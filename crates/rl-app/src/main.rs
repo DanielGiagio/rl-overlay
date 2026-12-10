@@ -1,7 +1,9 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod widgets;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -11,7 +13,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use rl_core::{
     AppEvent, AppSettings, AuthStatus, AutoSaveFilter, MatchSnapshot, PendingReplay,
     PlaylistCategory, PsynetCommand, PsynetEvent, ReplayDestinations, SaveTriggerReason,
-    StatsEvent, SyncMode, TargetSpec, TargetState, Win32Event, classify_playlist, playlist_label,
+    StatsEvent, SyncMode, SyncedReplayRecord, TargetSpec, TargetState, ToggleHotkey, Win32Event,
+    classify_playlist, playlist_label,
 };
 use rl_psynet::storage::ReplayFolders;
 use rl_stats::config::{self, StatsApiConfigStatus};
@@ -70,10 +73,14 @@ fn main() -> eframe::Result {
 
             let win32_tx = tx.clone();
             let win32_ctx = cc.egui_ctx.clone();
-            let tracker = rl_win32::spawn_tracker(target.clone(), move |event| {
-                let _ = win32_tx.send(AppEvent::Win32(event));
-                win32_ctx.request_repaint();
-            });
+            let tracker = rl_win32::spawn_tracker(
+                target.clone(),
+                initial_settings.toggle_hotkey,
+                move |event| {
+                    let _ = win32_tx.send(AppEvent::Win32(event));
+                    win32_ctx.request_repaint();
+                },
+            );
 
             if !is_mock {
                 let stats_tx = tx.clone();
@@ -131,6 +138,22 @@ fn open_https_url(url: &str) {
     }
 }
 
+fn open_folder_in_explorer(dir: &Path) {
+    let _ = Command::new("explorer.exe").arg(dir).spawn();
+}
+
+fn format_map_name(raw: &str) -> String {
+    let stripped = raw
+        .strip_suffix("_P")
+        .or_else(|| raw.strip_suffix("_p"))
+        .unwrap_or(raw);
+    if stripped.is_empty() {
+        "Unknown Arena".to_string()
+    } else {
+        stripped.replace('_', " ")
+    }
+}
+
 fn apply_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.window_fill = egui::Color32::from_rgba_unmultiplied(16, 16, 20, 240);
@@ -180,6 +203,10 @@ struct OverlayApp {
     target_state: Option<TargetState>,
     last_applied_rect: Option<rl_core::TargetRect>,
     interactive: bool,
+    opened_from_tray: bool,
+    toggle_hotkey: ToggleHotkey,
+    start_with_windows: bool,
+    startup_notice: Option<String>,
 
     stats_config: Option<StatsApiConfigStatus>,
     config_notice: Option<String>,
@@ -188,6 +215,7 @@ struct OverlayApp {
     active_match: Option<ActiveMatch>,
     locally_saved_guids: HashSet<String>,
     pending_replays: Vec<PendingReplay>,
+    recent_replays: Vec<SyncedReplayRecord>,
     active_toast: Option<ToastMessage>,
     mock_match_counter: u32,
 
@@ -230,6 +258,10 @@ impl OverlayApp {
             target_state: None,
             last_applied_rect: None,
             interactive: false,
+            opened_from_tray: false,
+            toggle_hotkey: initial_settings.toggle_hotkey,
+            start_with_windows: rl_win32::is_start_with_windows_enabled(),
+            startup_notice: None,
             stats_config,
             config_notice: None,
             stats_connected: is_mock,
@@ -237,6 +269,7 @@ impl OverlayApp {
             active_match: None,
             locally_saved_guids: HashSet::new(),
             pending_replays: Vec::new(),
+            recent_replays: Vec::new(),
             active_toast: None,
             mock_match_counter: 1,
             auth_status: AuthStatus::SignedOut,
@@ -271,6 +304,7 @@ impl OverlayApp {
             save_filter: self.save_filter.clone(),
             sync_mode: self.sync_mode,
             destinations: self.destinations.clone(),
+            toggle_hotkey: self.toggle_hotkey,
             show_status_badge,
             show_toasts,
         };
@@ -279,11 +313,29 @@ impl OverlayApp {
         }
     }
 
+    fn open_replays_folder(&self) {
+        let target = self
+            .folders
+            .active_targets(&self.destinations)
+            .into_iter()
+            .find(|p| p.exists())
+            .or_else(|| self.folders.epic_demos.clone())
+            .or_else(|| self.folders.steam_demos.clone())
+            .or_else(|| self.folders.tagame_dir.clone());
+
+        if let Some(dir) = target {
+            open_folder_in_explorer(&dir);
+        }
+    }
+
     fn set_interactive(&mut self, enabled: bool) {
         if self.interactive == enabled {
             return;
         }
         self.interactive = enabled;
+        if !enabled {
+            self.opened_from_tray = false;
+        }
         rl_win32::set_click_through(self.overlay_hwnd, !enabled);
         if enabled {
             rl_win32::focus_window(self.overlay_hwnd);
@@ -528,6 +580,9 @@ impl OverlayApp {
                     self.last_sync_status = Some(format!("Sync error: {first_err}"));
                 }
             }
+            PsynetEvent::RecentReplaysUpdated(list) => {
+                self.recent_replays = list;
+            }
         }
     }
 
@@ -576,19 +631,34 @@ impl OverlayApp {
                             )));
                         }
 
-                        if !state.is_focused && self.interactive {
+                        if !state.is_focused && self.interactive && !self.opened_from_tray {
                             self.set_interactive(false);
                         }
-                    } else if self.interactive {
+                    } else if self.interactive && !self.opened_from_tray {
                         self.set_interactive(false);
                     }
                 }
                 AppEvent::Win32(Win32Event::ToggleInteractive) => {
-                    let can_interact =
-                        self.is_mock || self.target_state.is_some_and(|s| s.is_focused);
+                    let can_interact = self.is_mock
+                        || self.opened_from_tray
+                        || self.target_state.is_some_and(|s| s.is_focused);
                     if can_interact {
                         self.set_interactive(!self.interactive);
                     }
+                }
+                AppEvent::Win32(Win32Event::TrayOpenMenu) => {
+                    self.opened_from_tray = true;
+                    self.set_interactive(true);
+                }
+                AppEvent::Win32(Win32Event::TraySyncNow) => {
+                    let _ = self.psynet_tx.send(PsynetCommand::SyncNow);
+                }
+                AppEvent::Win32(Win32Event::TrayOpenReplaysFolder) => {
+                    self.open_replays_folder();
+                }
+                AppEvent::Win32(Win32Event::TrayQuit) => {
+                    self.tracker.shutdown();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 AppEvent::Stats(stats_event) => self.handle_stats_event(stats_event),
                 AppEvent::Psynet(psynet_event) => self.handle_psynet_event(psynet_event),
@@ -620,7 +690,10 @@ impl OverlayApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.button("Close (F2)").clicked() {
+                                    if ui
+                                        .button(format!("Close ({})", self.toggle_hotkey.label()))
+                                        .clicked()
+                                    {
                                         close_menu = true;
                                     }
                                 },
@@ -767,6 +840,48 @@ impl OverlayApp {
                                     self.persist_settings();
                                 }
                             });
+
+                            if self.folders.tagame_dir.is_some()
+                                && ui.button("Open Replays Folder").clicked()
+                            {
+                                self.open_replays_folder();
+                            }
+
+                            // --- Recent Synced Replays ---
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Recent Synced Replays ({})",
+                                    self.recent_replays.len()
+                                ))
+                                .size(13.0)
+                                .strong()
+                                .color(egui::Color32::from_rgb(200, 200, 210)),
+                            );
+                            if self.recent_replays.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("No replays synced yet.")
+                                        .size(11.5)
+                                        .color(egui::Color32::from_rgb(145, 145, 158)),
+                                );
+                            } else {
+                                for rec in self.recent_replays.iter().take(5) {
+                                    let mode = rec
+                                        .playlist_id
+                                        .map(playlist_label)
+                                        .unwrap_or_else(|| "Online".into());
+                                    let map = format_map_name(&rec.map_name);
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "• {mode} • {map} ({}-{})",
+                                            rec.score.0, rec.score.1
+                                        ))
+                                        .size(11.5),
+                                    );
+                                }
+                            }
 
                             // --- Stats API Setup ---
                             ui.add_space(10.0);
@@ -977,6 +1092,54 @@ impl OverlayApp {
                                 });
                             }
 
+                            // --- Controls & Startup ---
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new("Overlay Controls & Startup")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(200, 200, 210)),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Menu hotkey:");
+                                for hk in ToggleHotkey::ALL {
+                                    if ui
+                                        .selectable_label(self.toggle_hotkey == hk, hk.label())
+                                        .clicked()
+                                        && self.toggle_hotkey != hk
+                                    {
+                                        self.toggle_hotkey = hk;
+                                        self.tracker.set_hotkey(hk);
+                                        self.persist_settings();
+                                    }
+                                }
+                            });
+                            if ui
+                                .checkbox(&mut self.start_with_windows, "Start with Windows")
+                                .changed()
+                            {
+                                match rl_win32::set_start_with_windows(self.start_with_windows) {
+                                    Ok(()) => {
+                                        self.startup_notice = None;
+                                    }
+                                    Err(err) => {
+                                        self.start_with_windows =
+                                            rl_win32::is_start_with_windows_enabled();
+                                        self.startup_notice = Some(err);
+                                    }
+                                }
+                            }
+                            if let Some(notice) = &self.startup_notice {
+                                ui.label(
+                                    egui::RichText::new(notice)
+                                        .size(11.0)
+                                        .color(egui::Color32::from_rgb(235, 130, 100)),
+                                );
+                            }
+
                             // --- Widgets ---
                             ui.add_space(10.0);
                             ui.separator();
@@ -1005,6 +1168,7 @@ impl OverlayApp {
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
                             if ui.button("Quit Overlay").clicked() {
+                                self.tracker.shutdown();
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
                         });
@@ -1014,6 +1178,12 @@ impl OverlayApp {
         if close_menu {
             self.set_interactive(false);
         }
+    }
+}
+
+impl Drop for OverlayApp {
+    fn drop(&mut self) {
+        self.tracker.shutdown();
     }
 }
 
@@ -1034,27 +1204,31 @@ impl eframe::App for OverlayApp {
             self.active_toast = None;
         }
 
-        let should_render = self.is_mock || self.target_state.is_some_and(|s| s.is_focused);
+        let target_focused = self.is_mock || self.target_state.is_some_and(|s| s.is_focused);
+        let should_render = target_focused || (self.opened_from_tray && self.interactive);
         if !should_render {
             return;
         }
 
-        let target_label = match &self.target_spec {
-            TargetSpec::RocketLeague => "Rocket League",
-            TargetSpec::WindowClass(c) => c.as_str(),
-            TargetSpec::Mock => "Mock Mode",
-        };
-        let badge_state = self.compute_badge_state();
+        if target_focused {
+            let target_label = match &self.target_spec {
+                TargetSpec::RocketLeague => "Rocket League",
+                TargetSpec::WindowClass(c) => c.as_str(),
+                TargetSpec::Mock => "Mock Mode",
+            };
+            let badge_state = self.compute_badge_state();
 
-        let widget_ctx = WidgetContext {
-            target_label,
-            badge_state: &badge_state,
-            active_toast: self.active_toast.as_ref(),
-        };
+            let widget_ctx = WidgetContext {
+                target_label,
+                hotkey_label: self.toggle_hotkey.label(),
+                badge_state: &badge_state,
+                active_toast: self.active_toast.as_ref(),
+            };
 
-        for widget in &mut self.widgets {
-            if widget.enabled() {
-                widget.draw(&ctx, &widget_ctx);
+            for widget in &mut self.widgets {
+                if widget.enabled() {
+                    widget.draw(&ctx, &widget_ctx);
+                }
             }
         }
 

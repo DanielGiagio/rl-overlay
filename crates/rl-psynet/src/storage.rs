@@ -3,8 +3,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rl_core::ReplayDestinations;
+use rl_core::{ReplayDestinations, SyncedReplayRecord};
 use serde::{Deserialize, Serialize};
+
+const MAX_RECENT_REPLAYS: usize = 15;
 
 /// Auto-discovered Rocket League replay directories for Steam (`Demos`) and Epic (`DemosEpic`).
 #[derive(Debug, Clone, Default)]
@@ -62,10 +64,13 @@ impl ReplayFolders {
     }
 }
 
-/// Persistent set of `MatchGuid`s already saved so we never re-download the same match.
+/// Persistent set of `MatchGuid`s already saved so we never re-download the same match,
+/// alongside a short history of recently synced match metadata for display in the overlay UI.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ReplayIndex {
     saved_guids: HashSet<String>,
+    #[serde(default)]
+    recent: Vec<SyncedReplayRecord>,
     #[serde(skip)]
     path: PathBuf,
 }
@@ -94,6 +99,33 @@ impl ReplayIndex {
     pub fn mark_saved(&mut self, match_guid: &str) -> io::Result<()> {
         self.saved_guids.insert(normalize_guid(match_guid));
         self.save()
+    }
+
+    pub fn record_synced(&mut self, mut record: SyncedReplayRecord) -> io::Result<()> {
+        let norm = normalize_guid(&record.match_guid);
+        record.match_guid = norm.clone();
+        self.saved_guids.insert(norm.clone());
+        self.recent.retain(|r| normalize_guid(&r.match_guid) != norm);
+        self.recent.push(record);
+        self.recent.sort_by_key(|r| std::cmp::Reverse(r.timestamp));
+        self.recent.truncate(MAX_RECENT_REPLAYS);
+        self.save()
+    }
+
+    pub fn backfill_recent(&mut self, mut record: SyncedReplayRecord) -> bool {
+        let norm = normalize_guid(&record.match_guid);
+        if self.recent.iter().any(|r| normalize_guid(&r.match_guid) == norm) {
+            return false;
+        }
+        record.match_guid = norm;
+        self.recent.push(record);
+        self.recent.sort_by_key(|r| std::cmp::Reverse(r.timestamp));
+        self.recent.truncate(MAX_RECENT_REPLAYS);
+        true
+    }
+
+    pub fn recent_replays(&self) -> &[SyncedReplayRecord] {
+        &self.recent
     }
 
     pub fn save(&self) -> io::Result<()> {

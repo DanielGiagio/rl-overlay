@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use reqwest::Client;
-use rl_core::{AutoSaveFilter, PlaylistCategory, classify_playlist};
+use rl_core::{AutoSaveFilter, PlaylistCategory, SyncedReplayRecord, classify_playlist};
 use storage::{ReplayIndex, write_replay_to_targets};
 
 /// A match record returned by PsyNet's `Matches/GetMatchHistory v1`.
@@ -16,6 +16,9 @@ pub struct RemoteMatchReplay {
     pub match_guid: String,
     pub replay_url: String,
     pub playlist_id: Option<i32>,
+    pub map_name: String,
+    pub score: (i32, i32),
+    pub timestamp: i64,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -100,11 +103,19 @@ pub async fn sync_replays(
         return summary;
     }
 
+    let mut backfilled = false;
     for entry in matches {
         match decide_match_sync(entry, filter, index) {
             MatchSyncDecision::SkipEmpty => continue,
             MatchSyncDecision::SkipAlreadySaved => {
                 summary.skipped_existing += 1;
+                backfilled |= index.backfill_recent(SyncedReplayRecord {
+                    match_guid: entry.match_guid.clone(),
+                    playlist_id: entry.playlist_id,
+                    map_name: entry.map_name.clone(),
+                    score: entry.score,
+                    timestamp: entry.timestamp,
+                });
                 continue;
             }
             MatchSyncDecision::SkipFiltered => {
@@ -117,7 +128,14 @@ pub async fn sync_replays(
         match download_replay_bytes(client, &entry.replay_url).await {
             Ok(bytes) => match write_replay_to_targets(&entry.match_guid, &bytes, targets) {
                 Ok(_) => {
-                    if let Err(err) = index.mark_saved(&entry.match_guid) {
+                    let record = SyncedReplayRecord {
+                        match_guid: entry.match_guid.clone(),
+                        playlist_id: entry.playlist_id,
+                        map_name: entry.map_name.clone(),
+                        score: entry.score,
+                        timestamp: entry.timestamp,
+                    };
+                    if let Err(err) = index.record_synced(record) {
                         summary
                             .failed
                             .push((entry.match_guid.clone(), format!("index save error: {err}")));
@@ -135,6 +153,10 @@ pub async fn sync_replays(
                 summary.failed.push((entry.match_guid.clone(), err));
             }
         }
+    }
+
+    if backfilled {
+        let _ = index.save();
     }
 
     summary
@@ -161,16 +183,25 @@ mod tests {
             match_guid: "RANKED-1".into(),
             replay_url: "https://example.invalid/ranked.replay".into(),
             playlist_id: Some(11),
+            map_name: "Stadium_P".into(),
+            score: (3, 1),
+            timestamp: 100,
         };
         let casual = RemoteMatchReplay {
             match_guid: "CASUAL-1".into(),
             replay_url: "https://example.invalid/casual.replay".into(),
             playlist_id: Some(2),
+            map_name: "Park_P".into(),
+            score: (2, 2),
+            timestamp: 101,
         };
         let already_saved = RemoteMatchReplay {
             match_guid: "saved-1".into(),
             replay_url: "https://example.invalid/saved.replay".into(),
             playlist_id: Some(11),
+            map_name: "UtopiaStadium_P".into(),
+            score: (1, 0),
+            timestamp: 102,
         };
 
         assert_eq!(

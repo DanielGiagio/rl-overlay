@@ -52,6 +52,9 @@ pub async fn run_psynet_worker(
     let initial_auth = epic::check_saved_login();
     let mut is_signed_in = matches!(initial_auth, AuthStatus::SignedIn { .. });
     on_event(PsynetEvent::AuthChanged(initial_auth));
+    on_event(PsynetEvent::RecentReplaysUpdated(
+        index.recent_replays().to_vec(),
+    ));
 
     let on_event = std::sync::Arc::new(on_event);
 
@@ -246,6 +249,9 @@ async fn execute_sync(
             if summary.failed.is_empty() {
                 *has_pending_matches = false;
             }
+            on_event(PsynetEvent::RecentReplaysUpdated(
+                index.recent_replays().to_vec(),
+            ));
             let errors = summary
                 .failed
                 .into_iter()

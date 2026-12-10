@@ -117,6 +117,12 @@ pub async fn fetch_recent_matches(
             match_guid: entry.match_info.match_guid,
             replay_url: entry.replay_url,
             playlist_id: Some(entry.match_info.playlist as i32),
+            map_name: entry.match_info.map_name,
+            score: (
+                entry.match_info.team0_score as i32,
+                entry.match_info.team1_score as i32,
+            ),
+            timestamp: entry.match_info.record_start_timestamp,
         })
         .collect())
 }
