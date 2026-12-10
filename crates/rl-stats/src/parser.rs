@@ -45,11 +45,11 @@ impl JsonStreamSplitter {
                 b'{' => depth += 1,
                 b'}' => {
                     depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        if let Some(s) = start.take() {
-                            frames.push(self.buf[s..=i].to_vec());
-                            consumed = i + 1;
-                        }
+                    if depth == 0
+                        && let Some(s) = start.take()
+                    {
+                        frames.push(self.buf[s..=i].to_vec());
+                        consumed = i + 1;
                     }
                 }
                 _ => {}

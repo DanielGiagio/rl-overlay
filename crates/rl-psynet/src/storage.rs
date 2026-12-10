@@ -16,16 +16,11 @@ pub struct ReplayFolders {
 
 impl ReplayFolders {
     pub fn discover() -> Self {
-        let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
-            return Self::default();
-        };
+        Self::discover_with_documents(None)
+    }
 
-        let candidates = [
-            profile.join(r"Documents\My Games\Rocket League\TAGame"),
-            profile.join(r"OneDrive\Documents\My Games\Rocket League\TAGame"),
-        ];
-
-        let Some(tagame_dir) = candidates.into_iter().find(|p| p.exists()) else {
+    pub fn discover_with_documents(known_documents: Option<&Path>) -> Self {
+        let Some(tagame_dir) = rl_core::discover_tagame_dir(known_documents) else {
             return Self::default();
         };
 
@@ -43,24 +38,24 @@ impl ReplayFolders {
     /// Only writes to folders that already exist (or falls back to creating `DemosEpic` if neither exists).
     pub fn active_targets(&self, prefs: &ReplayDestinations) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        if prefs.save_to_steam {
-            if let Some(p) = &self.steam_demos {
-                out.push(p.clone());
-            }
+        if prefs.save_to_steam
+            && let Some(p) = &self.steam_demos
+        {
+            out.push(p.clone());
         }
-        if prefs.save_to_epic {
-            if let Some(p) = &self.epic_demos {
-                out.push(p.clone());
-            }
+        if prefs.save_to_epic
+            && let Some(p) = &self.epic_demos
+        {
+            out.push(p.clone());
         }
         // If Rocket League has never saved a replay before, neither Demos folder may exist yet.
-        if out.is_empty() {
-            if let Some(tagame) = &self.tagame_dir {
-                if prefs.save_to_epic {
-                    out.push(tagame.join("DemosEpic"));
-                } else if prefs.save_to_steam {
-                    out.push(tagame.join("Demos"));
-                }
+        if out.is_empty()
+            && let Some(tagame) = &self.tagame_dir
+        {
+            if prefs.save_to_epic {
+                out.push(tagame.join("DemosEpic"));
+            } else if prefs.save_to_steam {
+                out.push(tagame.join("Demos"));
             }
         }
         out
@@ -105,8 +100,7 @@ impl ReplayIndex {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        let json = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
         atomic_write(&self.path, json.as_bytes())
     }
 }

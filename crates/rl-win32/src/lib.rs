@@ -1,16 +1,19 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use rl_core::{TargetRect, TargetSpec, TargetState, Win32Event};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, ClientToScreen, GetStockObject};
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_F2,
 };
+use windows::Win32::UI::Shell::{FOLDERID_Documents, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, FindWindowW, GCLP_HBRBACKGROUND, GWL_EXSTYLE, GetClientRect,
@@ -316,5 +319,16 @@ pub fn focus_window(raw_hwnd: isize) {
         if IsWindow(Some(hwnd)).as_bool() {
             let _ = SetForegroundWindow(hwnd);
         }
+    }
+}
+
+/// Returns Windows' active `Documents` Known Folder (`FOLDERID_Documents`),
+/// matching the exact path Rocket League (UE3) uses for `My Games\Rocket League`.
+pub fn documents_dir() -> Option<PathBuf> {
+    unsafe {
+        let raw = SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, None).ok()?;
+        let path = raw.to_string().ok().map(PathBuf::from);
+        CoTaskMemFree(Some(raw.0 as *const c_void));
+        path.filter(|p| !p.as_os_str().is_empty())
     }
 }

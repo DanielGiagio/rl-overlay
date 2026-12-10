@@ -15,17 +15,23 @@ pub struct StatsApiConfigStatus {
 }
 
 pub fn discover_config_dir() -> Option<PathBuf> {
-    let profile = PathBuf::from(std::env::var_os("USERPROFILE")?);
-    let candidates = [
-        profile.join(r"Documents\My Games\Rocket League\TAGame\Config"),
-        profile.join(r"OneDrive\Documents\My Games\Rocket League\TAGame\Config"),
-    ];
+    discover_config_dir_with_documents(None)
+}
 
-    candidates.into_iter().find(|p| p.exists())
+pub fn discover_config_dir_with_documents(known_documents: Option<&Path>) -> Option<PathBuf> {
+    let tagame = rl_core::discover_tagame_dir(known_documents)?;
+    let cfg = tagame.join("Config");
+    cfg.exists().then_some(cfg)
 }
 
 pub fn inspect_config() -> Option<StatsApiConfigStatus> {
-    let dir = discover_config_dir()?;
+    inspect_config_with_documents(None)
+}
+
+pub fn inspect_config_with_documents(
+    known_documents: Option<&Path>,
+) -> Option<StatsApiConfigStatus> {
+    let dir = discover_config_dir_with_documents(known_documents)?;
     let ta_ini = dir.join("TAStatsAPI.ini");
     let default_ini = dir.join("DefaultStatsAPI.ini");
 
@@ -56,7 +62,14 @@ pub fn inspect_config() -> Option<StatsApiConfigStatus> {
 
 /// Creates or updates TAStatsAPI.ini while preserving existing keys and any non-zero PacketSendRate.
 pub fn enable_stats_api() -> io::Result<StatsApiConfigStatus> {
-    let dir = discover_config_dir().ok_or_else(|| {
+    enable_stats_api_with_documents(None)
+}
+
+/// Creates or updates TAStatsAPI.ini using an optional Windows Known Folder `Documents` path.
+pub fn enable_stats_api_with_documents(
+    known_documents: Option<&Path>,
+) -> io::Result<StatsApiConfigStatus> {
+    let dir = discover_config_dir_with_documents(known_documents).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             "Could not find Rocket League TAGame\\Config folder in Documents",
@@ -124,10 +137,10 @@ fn parse_exporter_section(contents: &str) -> (u16, u32) {
                 if let Ok(p) = val.parse::<u16>() {
                     port = p;
                 }
-            } else if key.eq_ignore_ascii_case("PacketSendRate") {
-                if let Ok(r) = val.parse::<u32>() {
-                    rate = r;
-                }
+            } else if key.eq_ignore_ascii_case("PacketSendRate")
+                && let Ok(r) = val.parse::<u32>()
+            {
+                rate = r;
             }
         }
     }
@@ -161,19 +174,17 @@ fn upsert_exporter_section(contents: &str, port: u16, rate: u32) -> String {
             continue;
         }
 
-        if in_section {
-            if let Some((key, _)) = trimmed.split_once('=') {
-                let key = key.trim();
-                if key.eq_ignore_ascii_case("Port") {
-                    out.push(format!("Port={port}"));
-                    wrote_port = true;
-                    continue;
-                }
-                if key.eq_ignore_ascii_case("PacketSendRate") {
-                    out.push(format!("PacketSendRate={rate}"));
-                    wrote_rate = true;
-                    continue;
-                }
+        if in_section && let Some((key, _)) = trimmed.split_once('=') {
+            let key = key.trim();
+            if key.eq_ignore_ascii_case("Port") {
+                out.push(format!("Port={port}"));
+                wrote_port = true;
+                continue;
+            }
+            if key.eq_ignore_ascii_case("PacketSendRate") {
+                out.push(format!("PacketSendRate={rate}"));
+                wrote_rate = true;
+                continue;
             }
         }
 

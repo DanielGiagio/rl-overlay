@@ -1,6 +1,7 @@
 mod widgets;
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -23,7 +24,8 @@ use widgets::{
 fn main() -> eframe::Result {
     let target = parse_target_arg();
     let is_mock = target == TargetSpec::Mock;
-    let stats_config = config::inspect_config();
+    let known_documents = rl_win32::documents_dir();
+    let stats_config = config::inspect_config_with_documents(known_documents.as_deref());
     let stats_port = stats_config
         .as_ref()
         .map(|c| c.port)
@@ -84,6 +86,7 @@ fn main() -> eframe::Result {
             let psynet_event_tx = tx.clone();
             let psynet_ctx = cc.egui_ctx.clone();
             runtime.spawn(rl_psynet::worker::run_psynet_worker(
+                known_documents.clone(),
                 psynet_rx,
                 move |event| {
                     let _ = psynet_event_tx.send(AppEvent::Psynet(event));
@@ -94,6 +97,7 @@ fn main() -> eframe::Result {
             Ok(Box::new(OverlayApp::new(
                 target,
                 is_mock,
+                known_documents,
                 overlay_hwnd,
                 rx,
                 tracker,
@@ -160,6 +164,7 @@ impl ActiveMatch {
 struct OverlayApp {
     target_spec: TargetSpec,
     is_mock: bool,
+    known_documents: Option<PathBuf>,
     overlay_hwnd: isize,
     rx: Receiver<AppEvent>,
     tracker: TrackerHandle,
@@ -195,6 +200,7 @@ impl OverlayApp {
     fn new(
         target_spec: TargetSpec,
         is_mock: bool,
+        known_documents: Option<PathBuf>,
         overlay_hwnd: isize,
         rx: Receiver<AppEvent>,
         tracker: TrackerHandle,
@@ -202,9 +208,11 @@ impl OverlayApp {
         stats_config: Option<StatsApiConfigStatus>,
         runtime: tokio::runtime::Runtime,
     ) -> Self {
+        let folders = ReplayFolders::discover_with_documents(known_documents.as_deref());
         Self {
             target_spec,
             is_mock,
+            known_documents,
             overlay_hwnd,
             rx,
             tracker,
@@ -225,7 +233,7 @@ impl OverlayApp {
             auth_status: AuthStatus::SignedOut,
             sync_mode: SyncMode::default(),
             destinations: ReplayDestinations::default(),
-            folders: ReplayFolders::discover(),
+            folders,
             is_syncing: false,
             last_sync_status: None,
             widgets: vec![
@@ -503,7 +511,14 @@ impl OverlayApp {
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 AppEvent::Win32(Win32Event::TargetChanged(next)) => {
+                    let was_absent = self.target_state.is_none();
                     self.target_state = next;
+
+                    if was_absent && next.is_some() && !self.is_mock {
+                        self.folders =
+                            ReplayFolders::discover_with_documents(self.known_documents.as_deref());
+                        let _ = self.psynet_tx.send(PsynetCommand::NotifyGameLaunched);
+                    }
 
                     if let Some(state) = next {
                         if self.last_applied_rect != Some(state.rect) {
@@ -545,7 +560,7 @@ impl OverlayApp {
     fn draw_interactive_menu(&mut self, ctx: &egui::Context) {
         let mut close_menu = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
-        egui::Area::new(egui::Id::new("interactive_menu"))
+        egui::Area::new(egui::Id::unique("interactive_menu"))
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 egui::Frame::new()
@@ -745,7 +760,9 @@ impl OverlayApp {
                                     ui.horizontal(|ui| {
                                         ui.label("Not enabled in TAStatsAPI.ini");
                                         if ui.button("Enable Auto-Setup").clicked() {
-                                            match config::enable_stats_api() {
+                                            match config::enable_stats_api_with_documents(
+                                                self.known_documents.as_deref(),
+                                            ) {
                                                 Ok(updated) => {
                                                     self.stats_config = Some(updated);
                                                     self.config_notice = Some(

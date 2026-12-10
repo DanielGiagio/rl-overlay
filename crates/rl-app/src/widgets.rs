@@ -85,7 +85,7 @@ impl OverlayWidget for StatusBadgeWidget {
             ),
         };
 
-        egui::Area::new(egui::Id::new("status_badge_widget"))
+        egui::Area::new(egui::Id::unique("status_badge_widget"))
             .anchor(egui::Align2::LEFT_TOP, [20.0, 20.0])
             .interactable(false)
             .show(ctx, |ui| {
@@ -156,7 +156,7 @@ impl OverlayWidget for ToastWidget {
         let remaining = toast.expires_at.saturating_duration_since(now);
         ctx.request_repaint_after(remaining + Duration::from_millis(20));
 
-        egui::Area::new(egui::Id::new("toast_widget"))
+        egui::Area::new(egui::Id::unique("toast_widget"))
             .anchor(egui::Align2::RIGHT_TOP, [-20.0, 20.0])
             .interactable(false)
             .show(ctx, |ui| {

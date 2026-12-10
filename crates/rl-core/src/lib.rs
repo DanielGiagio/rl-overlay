@@ -1,3 +1,9 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetSpec {
     RocketLeague,
@@ -199,6 +205,7 @@ pub enum PsynetCommand {
     UpdateDestinations(ReplayDestinations),
     UpdateSyncMode(SyncMode),
     NotifyMatchQueued,
+    NotifyGameLaunched,
     NotifyGameExited,
 }
 
@@ -220,20 +227,13 @@ pub enum AppEvent {
     Psynet(PsynetEvent),
 }
 
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SyncMode {
     /// Wait briefly after a match ends (gives PsyNet time to finalize the replay) then fetch.
+    #[default]
     AfterMatch,
     /// Only sync once Rocket League closes (zero risk of the in-menu "reconnect to Epic" popup).
     QuietOnGameExit,
-}
-
-impl Default for SyncMode {
-    fn default() -> Self {
-        Self::AfterMatch
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,4 +249,62 @@ impl Default for ReplayDestinations {
             save_to_epic: true,
         }
     }
+}
+
+/// Returns candidate `My Games\Rocket League\TAGame` folders in priority order,
+/// starting with Windows' Known Folder (`FOLDERID_Documents`) when provided,
+/// followed by OneDrive and `USERPROFILE` fallbacks.
+pub fn rocket_league_tagame_candidates(known_documents: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    let mut push_docs = |docs: PathBuf| {
+        let tagame = docs.join("My Games").join("Rocket League").join("TAGame");
+        let key = tagame.to_string_lossy().to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(tagame);
+        }
+    };
+
+    if let Some(docs) = known_documents {
+        push_docs(docs.to_path_buf());
+    }
+
+    for var in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
+        if let Some(base) = std::env::var_os(var) {
+            push_docs(PathBuf::from(base).join("Documents"));
+        }
+    }
+
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let profile = PathBuf::from(profile);
+        push_docs(profile.join("Documents"));
+        push_docs(profile.join("OneDrive").join("Documents"));
+    }
+
+    out
+}
+
+/// Picks the most active existing `TAGame` folder across candidate Documents roots.
+/// Prefers the folder with the newest `Logs\Launch.log` (breaking ties by candidate priority,
+/// so Windows' `FOLDERID_Documents` wins when no log exists yet).
+pub fn discover_tagame_dir(known_documents: Option<&Path>) -> Option<PathBuf> {
+    let existing: Vec<PathBuf> = rocket_league_tagame_candidates(known_documents)
+        .into_iter()
+        .filter(|p| p.exists())
+        .collect();
+
+    let newest_with_log = existing
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, dir)| {
+            let mtime = fs::metadata(dir.join("Logs").join("Launch.log"))
+                .and_then(|m| m.modified())
+                .ok()?;
+            Some((mtime, std::cmp::Reverse(idx), dir))
+        })
+        .max_by_key(|(mtime, rev_idx, _)| (*mtime, *rev_idx))
+        .map(|(_, _, dir)| dir.clone());
+
+    newest_with_log.or_else(|| existing.into_iter().next())
 }

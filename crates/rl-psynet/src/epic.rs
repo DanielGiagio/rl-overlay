@@ -1,15 +1,31 @@
+use std::fs;
+use std::path::Path;
+
 use rl_core::{AuthStatus, DeviceLoginPrompt};
 use rlru::auth::{AuthManager, EosTokenResponse};
 use rlru::paths::AppPaths;
 use secrecy::ExposeSecret;
 
 use crate::RemoteMatchReplay;
+use crate::client::PsynetError;
 
 const DEFAULT_ACCOUNT_SLOT: u32 = 1;
 
 fn auth_manager() -> Result<AuthManager, String> {
     let paths = AppPaths::discover().map_err(|e| format!("failed to resolve auth paths: {e}"))?;
     Ok(AuthManager::new(&paths, DEFAULT_ACCOUNT_SLOT))
+}
+
+fn has_non_empty_file(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn has_saved_tokens_in_dir(tokens_dir: &Path, account_slot: u32) -> bool {
+    let egs = tokens_dir.join(format!("account-{account_slot}-egs.refresh"));
+    let eos = tokens_dir.join(format!("account-{account_slot}-eos.refresh"));
+    has_non_empty_file(&egs) || has_non_empty_file(&eos)
 }
 
 fn effective_account_id(eos: &EosTokenResponse) -> &str {
@@ -21,15 +37,24 @@ fn effective_account_id(eos: &EosTokenResponse) -> &str {
 }
 
 pub fn check_saved_login() -> AuthStatus {
-    match auth_manager().and_then(|am| {
-        am.has_saved_login()
-            .map_err(|e| format!("failed to read saved login: {e}"))
-    }) {
-        Ok(true) => AuthStatus::SignedIn {
+    let paths = match AppPaths::discover() {
+        Ok(p) => p,
+        Err(err) => return AuthStatus::Error(format!("failed to resolve auth paths: {err}")),
+    };
+
+    // rlru's AuthManager::has_saved_login() only checks the EGS refresh token,
+    // whereas device-code logins persist the EOS refresh token (account-1-eos.refresh).
+    // Check both so device logins stay signed in across app restarts.
+    let am = AuthManager::new(&paths, DEFAULT_ACCOUNT_SLOT);
+    let has_egs = am.has_saved_login().unwrap_or(false);
+    let has_any = has_egs || has_saved_tokens_in_dir(&paths.tokens_dir(), DEFAULT_ACCOUNT_SLOT);
+
+    if has_any {
+        AuthStatus::SignedIn {
             account_label: "Saved Epic Session".into(),
-        },
-        Ok(false) => AuthStatus::SignedOut,
-        Err(err) => AuthStatus::Error(err),
+        }
+    } else {
+        AuthStatus::SignedOut
     }
 }
 
@@ -65,18 +90,24 @@ pub fn sign_out() -> Result<(), String> {
 
 pub async fn fetch_recent_matches(
     http: &reqwest::Client,
-) -> Result<Vec<RemoteMatchReplay>, String> {
-    let auth = auth_manager()?;
+    known_documents: Option<&Path>,
+) -> Result<Vec<RemoteMatchReplay>, PsynetError> {
+    let auth = auth_manager().map_err(PsynetError::Other)?;
     let eos = auth
         .restore_or_refresh()
         .await
-        .map_err(|e| format!("Epic session refresh failed (try signing in again): {e}"))?;
+        .map_err(|e| {
+            PsynetError::Other(format!(
+                "Epic session refresh failed (try signing in again): {e}"
+            ))
+        })?;
 
     let account_id = effective_account_id(&eos);
     let entries = crate::client::fetch_match_history(
         http,
         account_id,
         eos.access_token.expose_secret(),
+        known_documents,
     )
     .await?;
 
@@ -88,4 +119,27 @@ pub async fn fetch_recent_matches(
             playlist_id: Some(entry.match_info.playlist as i32),
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_saved_eos_device_login_token() {
+        let dir = std::env::temp_dir().join(format!("rl_overlay_epic_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        assert!(!has_saved_tokens_in_dir(&dir, 1));
+
+        let eos = dir.join("account-1-eos.refresh");
+        fs::write(&eos, "   \n").unwrap();
+        assert!(!has_saved_tokens_in_dir(&dir, 1));
+
+        fs::write(&eos, "sample-refresh-token\n").unwrap();
+        assert!(has_saved_tokens_in_dir(&dir, 1));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
