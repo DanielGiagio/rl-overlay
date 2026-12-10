@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod theme;
 mod widgets;
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use rl_core::{
-    AppEvent, AppSettings, AuthStatus, AutoSaveFilter, MatchSnapshot, PendingReplay,
+    AppEvent, AppSettings, AuthStatus, AutoSaveFilter, HudCorner, MatchSnapshot, PendingReplay,
     PlaylistCategory, PsynetCommand, PsynetEvent, ReplayDestinations, SaveTriggerReason,
     ScrimSettings, SessionMatchResult, SessionTracker, StatsEvent, SyncMode, SyncedReplayRecord,
     TargetSpec, TargetState, ToggleHotkey, Win32Event, classify_playlist, playlist_label,
@@ -24,6 +26,29 @@ use widgets::{
     BadgeState, OverlayWidget, SessionHudData, SessionHudWidget, StatusBadgeWidget, ToastMessage,
     ToastWidget, WidgetContext,
 };
+
+const APP_TITLE: &str = "Deenoh's RL Overlay";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuTab {
+    Dashboard,
+    AutoSave,
+    Hud,
+    Settings,
+    Dev,
+}
+
+impl MenuTab {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dashboard => "Dashboard",
+            Self::AutoSave => "Auto-Save",
+            Self::Hud => "HUD",
+            Self::Settings => "Settings",
+            Self::Dev => "Dev Mock",
+        }
+    }
+}
 
 fn main() -> eframe::Result {
     let target = parse_target_arg();
@@ -57,10 +82,10 @@ fn main() -> eframe::Result {
     };
 
     eframe::run_native(
-        "RL Replay Overlay",
+        APP_TITLE,
         options,
         Box::new(move |cc| {
-            apply_theme(&cc.egui_ctx);
+            theme::apply_theme(&cc.egui_ctx);
             let overlay_hwnd = cc
                 .window_handle()
                 .ok()
@@ -157,14 +182,6 @@ fn format_map_name(raw: &str) -> String {
     }
 }
 
-fn apply_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = egui::Color32::from_rgba_unmultiplied(16, 16, 20, 240);
-    visuals.window_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(220, 48, 48));
-    visuals.window_corner_radius = egui::CornerRadius::same(12);
-    ctx.set_visuals(visuals);
-}
-
 #[derive(Debug, Clone)]
 struct ActiveMatch {
     guid: String,
@@ -207,7 +224,10 @@ struct OverlayApp {
     last_applied_rect: Option<rl_core::TargetRect>,
     interactive: bool,
     opened_from_tray: bool,
+    active_tab: MenuTab,
     toggle_hotkey: ToggleHotkey,
+    hud_corner: HudCorner,
+    hud_opacity_pct: u8,
     start_with_windows: bool,
     startup_notice: Option<String>,
 
@@ -266,7 +286,10 @@ impl OverlayApp {
             last_applied_rect: None,
             interactive: false,
             opened_from_tray: false,
+            active_tab: MenuTab::Dashboard,
             toggle_hotkey: initial_settings.toggle_hotkey,
+            hud_corner: initial_settings.hud_corner,
+            hud_opacity_pct: initial_settings.hud_opacity_pct.clamp(50, 100),
             start_with_windows: rl_win32::is_start_with_windows_enabled(),
             startup_notice: None,
             stats_config,
@@ -313,6 +336,8 @@ impl OverlayApp {
             destinations: self.destinations.clone(),
             toggle_hotkey: self.toggle_hotkey,
             scrim: self.scrim.clone(),
+            hud_corner: self.hud_corner,
+            hud_opacity_pct: self.hud_opacity_pct,
             show_status_badge,
             show_toasts,
             show_session_hud,
@@ -342,6 +367,19 @@ impl OverlayApp {
 
         if let Some(dir) = target {
             open_folder_in_explorer(&dir);
+        }
+    }
+
+    fn enable_stats_api_now(&mut self) {
+        match config::enable_stats_api_with_documents(self.known_documents.as_deref()) {
+            Ok(updated) => {
+                self.stats_config = Some(updated);
+                self.config_notice =
+                    Some("Saved TAStatsAPI.ini! Restart Rocket League to activate.".into());
+            }
+            Err(err) => {
+                self.config_notice = Some(format!("Setup failed: {err}"));
+            }
         }
     }
 
@@ -411,7 +449,7 @@ impl OverlayApp {
                 m.score.1,
                 reason.label()
             ),
-            egui::Color32::from_rgb(225, 55, 55),
+            theme::SKY,
         );
 
         self.pending_replays.push(PendingReplay {
@@ -516,11 +554,7 @@ impl OverlayApp {
                 } else {
                     format!("Saved locally: {file_name}")
                 };
-                self.show_toast(
-                    "REPLAY SAVED IN-GAME",
-                    detail,
-                    egui::Color32::from_rgb(65, 210, 115),
-                );
+                self.show_toast("REPLAY SAVED IN-GAME", detail, theme::EMERALD);
             }
             StatsEvent::MatchEnded {
                 match_guid,
@@ -536,7 +570,7 @@ impl OverlayApp {
                     self.show_toast(
                         "NO-CONTEST SKIPPED",
                         "Cancelled match was not queued.",
-                        egui::Color32::from_rgb(150, 150, 165),
+                        theme::TEXT_MUTED,
                     );
                     return;
                 }
@@ -560,7 +594,7 @@ impl OverlayApp {
                     self.show_toast(
                         "EPIC ACCOUNT LINKED",
                         format!("Signed in as {account_label}"),
-                        egui::Color32::from_rgb(65, 210, 115),
+                        theme::EMERALD,
                     );
                 }
                 self.auth_status = status;
@@ -581,7 +615,7 @@ impl OverlayApp {
                         self.show_toast(
                             "REPLAYS SAVED TO DEMOS",
                             format!("Saved {downloaded} new replay(s) ({skipped} already saved)."),
-                            egui::Color32::from_rgb(65, 210, 115),
+                            theme::EMERALD,
                         );
                     }
                     self.last_sync_status = Some(format!(
@@ -589,11 +623,7 @@ impl OverlayApp {
                     ));
                 } else {
                     let first_err = errors[0].clone();
-                    self.show_toast(
-                        "REPLAY SYNC ISSUE",
-                        first_err.clone(),
-                        egui::Color32::from_rgb(230, 155, 60),
-                    );
+                    self.show_toast("REPLAY SYNC ISSUE", first_err.clone(), theme::AMBER);
                     self.last_sync_status = Some(format!("Sync error: {first_err}"));
                 }
             }
@@ -689,647 +719,882 @@ impl OverlayApp {
 
     fn draw_interactive_menu(&mut self, ctx: &egui::Context) {
         let mut close_menu = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut quit_app = false;
+
+        // Compute responsive menu dimensions so it fits cleanly on 720p, 1080p, 1440p, 4K,
+        // and high-DPI Windows displays without clipping or squishing text.
+        let screen = ctx.content_rect().size();
+        let max_w = (screen.x - 40.0).max(480.0);
+        let max_h = (screen.y - 40.0).max(360.0);
+        let menu_w = (screen.x * 0.56).clamp(580.0, 740.0).min(max_w);
+        let menu_h = (screen.y * 0.68).clamp(420.0, 540.0).min(max_h);
+        let sidebar_w = (menu_w * 0.25).clamp(155.0, 185.0);
+        let content_w = (menu_w - sidebar_w - 1.0).max(360.0);
 
         egui::Area::new(egui::Id::unique("interactive_menu"))
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .constrain(true)
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(egui::Color32::from_rgba_unmultiplied(15, 15, 19, 245))
+                    .fill(theme::BG_SHELL)
                     .corner_radius(egui::CornerRadius::same(14))
-                    .inner_margin(egui::Margin::same(20))
-                    .stroke(egui::Stroke::new(1.5, egui::Color32::from_rgb(225, 55, 55)))
+                    .inner_margin(egui::Margin::same(0))
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER_SHELL))
                     .show(ui, |ui| {
-                        ui.set_min_width(400.0);
+                        ui.set_min_size(egui::vec2(menu_w, menu_h));
+                        ui.set_max_size(egui::vec2(menu_w, menu_h));
 
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("RL OVERLAY CONTROLS")
-                                    .size(16.0)
-                                    .strong()
-                                    .color(egui::Color32::WHITE),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+
+                            // --- Left Sidebar (explicit top-down layout!) ---
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(sidebar_w, menu_h),
+                                egui::Layout::top_down(egui::Align::LEFT),
                                 |ui| {
-                                    if ui
-                                        .button(format!("Close ({})", self.toggle_hotkey.label()))
-                                        .clicked()
-                                    {
-                                        close_menu = true;
-                                    }
+                                    egui::Frame::new()
+                                        .fill(theme::BG_SIDEBAR)
+                                        .corner_radius(egui::CornerRadius {
+                                            nw: 14,
+                                            sw: 14,
+                                            ne: 0,
+                                            se: 0,
+                                        })
+                                        .inner_margin(egui::Margin::same(14))
+                                        .show(ui, |ui| {
+                                            let inner_w = (sidebar_w - 28.0).max(120.0);
+                                            let inner_h = (menu_h - 28.0).max(300.0);
+                                            ui.set_min_size(egui::vec2(inner_w, inner_h));
+                                            ui.set_max_size(egui::vec2(inner_w, inner_h));
+                                            self.draw_sidebar(ui, &mut close_menu, &mut quit_app);
+                                        });
                                 },
                             );
-                        });
 
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.add_space(8.0);
+                            // Subtle vertical divider between sidebar and page content
+                            let (div_rect, _) = ui
+                                .allocate_exact_size(egui::vec2(1.0, menu_h), egui::Sense::hover());
+                            ui.painter()
+                                .rect_filled(div_rect, 0.0, theme::BORDER_SUBTLE);
 
-                        egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
-                            // --- Epic Account & Replay Sync ---
-                            ui.label(
-                                egui::RichText::new("Epic Account & PsyNet Sync")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(200, 200, 210)),
-                            );
-                            ui.add_space(4.0);
+                            // --- Right Content Area (explicit top-down layout!) ---
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(content_w, menu_h),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    egui::Frame::new()
+                                        .inner_margin(egui::Margin::same(18))
+                                        .show(ui, |ui| {
+                                            let inner_w = (content_w - 36.0).max(300.0);
+                                            let inner_h = (menu_h - 36.0).max(300.0);
+                                            ui.set_min_size(egui::vec2(inner_w, inner_h));
+                                            ui.set_max_size(egui::vec2(inner_w, inner_h));
+                                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
 
-                            match &self.auth_status {
-                                AuthStatus::SignedOut => {
-                                    ui.horizontal(|ui| {
-                                        ui.label("Not signed in");
-                                        if ui.button("Sign in with Epic").clicked() {
-                                            let _ = self
-                                                .psynet_tx
-                                                .send(PsynetCommand::StartDeviceLogin);
-                                        }
-                                    });
-                                }
-                                AuthStatus::WaitingForBrowser(prompt) => {
-    let url = prompt.verification_url.clone();
-    let code = prompt.user_code.clone();
-    ui.label(
-        egui::RichText::new(format!("Enter code in browser: {code}"))
-            .strong()
-            .color(egui::Color32::from_rgb(245, 205, 95)),
-    );
-    ui.horizontal(|ui| {
-        if ui.button("Open Epic Login Page").clicked() {
-            open_https_url(&url);
-        }
-        if ui.button("Copy Code").clicked() {
-            ui.ctx().copy_text(code);
-        }
-    });
-}
-                                AuthStatus::SignedIn { account_label } => {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!("Linked: {account_label}"))
-                                                .color(egui::Color32::from_rgb(120, 215, 145)),
-                                        );
-                                        if ui
-                                            .add_enabled(
-                                                !self.is_syncing,
-                                                egui::Button::new(if self.is_syncing {
-                                                    "Syncing…"
-                                                } else {
-                                                    "Sync Now"
-                                                }),
-                                            )
-                                            .clicked()
-                                        {
-                                            let _ = self.psynet_tx.send(PsynetCommand::SyncNow);
-                                        }
-                                        if ui.button("Sign Out").clicked() {
-                                            let _ = self.psynet_tx.send(PsynetCommand::SignOut);
-                                        }
-                                    });
-                                }
-                                AuthStatus::Error(err) => {
-                                    ui.label(
-                                        egui::RichText::new(err)
-                                            .size(11.5)
-                                            .color(egui::Color32::from_rgb(235, 130, 100)),
-                                    );
-                                    if ui.button("Retry Epic Login").clicked() {
-                                        let _ = self
-                                            .psynet_tx
-                                            .send(PsynetCommand::StartDeviceLogin);
-                                    }
-                                }
-                            }
-
-                            if let Some(status) = &self.last_sync_status {
-                                ui.label(
-                                    egui::RichText::new(status)
-                                        .size(11.0)
-                                        .color(egui::Color32::from_rgb(175, 175, 190)),
-                                );
-                            }
-
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                ui.label("Sync timing:");
-                                if ui
-                                    .radio_value(
-                                        &mut self.sync_mode,
-                                        SyncMode::AfterMatch,
-                                        "After Match (15s)",
-                                    )
-                                    .changed()
-                                    || ui
-                                        .radio_value(
-                                            &mut self.sync_mode,
-                                            SyncMode::QuietOnGameExit,
-                                            "Quiet (On Exit)",
-                                        )
-                                        .changed()
-                                {
-                                    let _ = self
-                                        .psynet_tx
-                                        .send(PsynetCommand::UpdateSyncMode(self.sync_mode));
-                                    self.persist_settings();
-                                }
-                            });
-                            if self.sync_mode == SyncMode::QuietOnGameExit {
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Note: Live post-match MMR updates require After Match sync.",
-                                    )
-                                    .size(10.5)
-                                    .color(egui::Color32::from_rgb(160, 160, 175)),
-                                );
-                            }
-
-                            ui.horizontal(|ui| {
-                                ui.label("Save to:");
-                                let steam_tag = if self.folders.steam_demos.is_some() {
-                                    "Steam (Demos)"
-                                } else {
-                                    "Steam (not found)"
-                                };
-                                let epic_tag = if self.folders.epic_demos.is_some() {
-                                    "Epic (DemosEpic)"
-                                } else {
-                                    "Epic (not found)"
-                                };
-                                let changed_steam = ui
-                                    .checkbox(&mut self.destinations.save_to_steam, steam_tag)
-                                    .changed();
-                                let changed_epic = ui
-                                    .checkbox(&mut self.destinations.save_to_epic, epic_tag)
-                                    .changed();
-                                if changed_steam || changed_epic {
-                                    let _ = self.psynet_tx.send(
-                                        PsynetCommand::UpdateDestinations(
-                                            self.destinations.clone(),
-                                        ),
-                                    );
-                                    self.persist_settings();
-                                }
-                            });
-
-                            if self.folders.tagame_dir.is_some()
-                                && ui.button("Open Replays Folder").clicked()
-                            {
-                                self.open_replays_folder();
-                            }
-
-                            // --- Recent Synced Replays ---
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(10.0);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Recent Synced Replays ({})",
-                                    self.recent_replays.len()
-                                ))
-                                .size(13.0)
-                                .strong()
-                                .color(egui::Color32::from_rgb(200, 200, 210)),
-                            );
-                            if self.recent_replays.is_empty() {
-                                ui.label(
-                                    egui::RichText::new("No replays synced yet.")
-                                        .size(11.5)
-                                        .color(egui::Color32::from_rgb(145, 145, 158)),
-                                );
-                            } else {
-                                for rec in self.recent_replays.iter().take(5) {
-                                    let mode = rec
-                                        .playlist_id
-                                        .map(playlist_label)
-                                        .unwrap_or_else(|| "Online".into());
-                                    let map = format_map_name(&rec.map_name);
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "• {mode} • {map} ({}-{})",
-                                            rec.score.0, rec.score.1
-                                        ))
-                                        .size(11.5),
-                                    );
-                                }
-                            }
-
-                            // --- Session W/L & MMR ---
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(10.0);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Session W/L & MMR Tracker")
-                                        .size(13.0)
-                                        .strong()
-                                        .color(egui::Color32::from_rgb(200, 200, 210)),
-                                );
-                                if ui.button("Reset Session").clicked() {
-                                    self.session_tracker.reset();
-                                }
-                            });
-                            let (wins, losses) = self.session_tracker.wins_losses();
-                            let session_summary =
-                                if let Some(pl) = self.session_tracker.last_playlist_summary() {
-                                    let delta = pl.delta_mmr.round() as i32;
-                                    let sign = if delta > 0 { "+" } else { "" };
-                                    let mmr_str = pl
-                                        .current_mmr
-                                        .map(|m| format!(" {}", m.round() as i32))
-                                        .unwrap_or_default();
-                                    format!(
-                                        "{wins}W - {losses}L  •  {}{mmr_str} ({sign}{delta})",
-                                        playlist_label(pl.playlist_id)
-                                    )
-                                } else {
-                                    format!("{wins}W - {losses}L  •  No ranked matches yet")
-                                };
-                            ui.label(
-                                egui::RichText::new(session_summary)
-                                    .size(11.5)
-                                    .color(egui::Color32::from_rgb(175, 175, 190)),
-                            );
-                            if ui
-                                .checkbox(
-                                    &mut self.show_session_hud_at_zero,
-                                    "Show session HUD before first ranked match",
-                                )
-                                .changed()
-                            {
-                                self.persist_settings();
-                            }
-
-                            // --- Esports / Scrim Mode ---
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(10.0);
-                            ui.label(
-                                egui::RichText::new("Esports / Scrim Mode")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(200, 200, 210)),
-                            );
-                            ui.add_space(4.0);
-                            let mut scrim_changed = false;
-                            scrim_changed |= ui
-                                .checkbox(
-                                    &mut self.scrim.enabled,
-                                    "Save extra readable copies for Private Matches & Custom Tournaments",
-                                )
-                                .changed();
-                            if self.scrim.enabled {
-                                ui.horizontal(|ui| {
-                                    ui.label("Opponent / event tag:");
-                                    scrim_changed |= ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut self.scrim.session_tag)
-                                                .hint_text("e.g. vs_TeamX")
-                                                .desired_width(150.0),
-                                        )
-                                        .changed();
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("Custom folder:");
-                                    scrim_changed |= ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut self.scrim.custom_dir)
-                                                .hint_text(r"Default: TAGame\Scrims")
-                                                .desired_width(210.0),
-                                        )
-                                        .changed();
-                                });
-                                if resolve_scrim_base_dir(&self.folders, &self.scrim).is_some()
-                                    && ui.button("Open Scrims Folder").clicked()
-                                {
-                                    self.open_scrims_folder();
-                                }
-                            }
-                            if scrim_changed {
-                                let _ = self
-                                    .psynet_tx
-                                    .send(PsynetCommand::UpdateScrim(self.scrim.clone()));
-                                self.persist_settings();
-                            }
-
-                            // --- Stats API Setup ---
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(10.0);
-                            ui.label(
-                                egui::RichText::new("Rocket League Stats API")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(200, 200, 210)),
-                            );
-                            ui.add_space(4.0);
-
-                            match &self.stats_config {
-                                Some(cfg) if cfg.enabled => {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "Enabled (Port {}, {} Hz)  •  Socket: {}",
-                                            cfg.port,
-                                            cfg.packet_send_rate,
-                                            if self.stats_connected {
-                                                "Connected"
-                                            } else {
-                                                "Waiting for RL"
-                                            }
-                                        ))
-                                        .size(11.5)
-                                        .color(egui::Color32::from_rgb(120, 215, 145)),
-                                    );
-                                }
-                                Some(_) => {
-                                    ui.horizontal(|ui| {
-                                        ui.label("Not enabled in TAStatsAPI.ini");
-                                        if ui.button("Enable Auto-Setup").clicked() {
-                                            match config::enable_stats_api_with_documents(
-                                                self.known_documents.as_deref(),
-                                            ) {
-                                                Ok(updated) => {
-                                                    self.stats_config = Some(updated);
-                                                    self.config_notice = Some(
-                                                        "Saved TAStatsAPI.ini! Restart Rocket League to activate."
-                                                            .into(),
-                                                    );
-                                                }
-                                                Err(err) => {
-                                                    self.config_notice =
-                                                        Some(format!("Setup failed: {err}"));
-                                                }
-                                            }
-                                        }
-                                    });
-                                }
-                                None => {
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "Rocket League Documents folder not detected.",
-                                        )
-                                        .size(11.5)
-                                        .color(egui::Color32::from_rgb(220, 155, 80)),
-                                    );
-                                }
-                            }
-
-                            if let Some(notice) = &self.config_notice {
-                                ui.label(
-                                    egui::RichText::new(notice)
-                                        .size(11.0)
-                                        .color(egui::Color32::from_rgb(235, 195, 95)),
-                                );
-                            }
-
-                            // --- Auto-Save Playlist Filters ---
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(10.0);
-                            ui.label(
-                                egui::RichText::new("Auto-Save Match Filters")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(200, 200, 210)),
-                            );
-                            ui.add_space(4.0);
-                            let mut filter_changed = false;
-                            ui.horizontal_wrapped(|ui| {
-                                filter_changed |= ui
-                                    .checkbox(&mut self.save_filter.competitive, "Competitive")
-                                    .changed();
-                                filter_changed |= ui
-                                    .checkbox(
-                                        &mut self.save_filter.private_matches,
-                                        "Private Matches",
-                                    )
-                                    .changed();
-                                filter_changed |= ui
-                                    .checkbox(&mut self.save_filter.tournaments, "Tournaments")
-                                    .changed();
-                                filter_changed |= ui
-                                    .checkbox(&mut self.save_filter.casual, "Casual")
-                                    .changed();
-                                filter_changed |= ui
-                                    .checkbox(&mut self.save_filter.other_online, "Other / LTMs")
-                                    .changed();
-                            });
-                            filter_changed |= ui
-                                .checkbox(
-                                    &mut self.save_filter.skip_no_contest,
-                                    "Skip cancelled / no-contest matches",
-                                )
-                                .changed();
-                            if filter_changed {
-                                let _ = self
-                                    .psynet_tx
-                                    .send(PsynetCommand::UpdateFilter(self.save_filter.clone()));
-                                self.persist_settings();
-                            }
-
-                            // --- Queued Replays ---
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(10.0);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Pending Auto-Save Queue ({})",
-                                    self.pending_replays.len()
-                                ))
-                                .size(13.0)
-                                .strong()
-                                .color(egui::Color32::from_rgb(200, 200, 210)),
-                            );
-                            if self.pending_replays.is_empty() {
-                                ui.label(
-                                    egui::RichText::new("No matches queued yet.")
-                                        .size(11.5)
-                                        .color(egui::Color32::from_rgb(145, 145, 158)),
-                                );
-                            } else {
-                                for item in self.pending_replays.iter().rev().take(4) {
-                                    let mode = item
-                                        .playlist_id
-                                        .map(playlist_label)
-                                        .unwrap_or_else(|| "Online".into());
-                                    let arena = item.arena.as_deref().unwrap_or("Unknown Arena");
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "• {mode} • {arena} ({}-{}) — {}",
-                                            item.score.0,
-                                            item.score.1,
-                                            item.reason.label()
-                                        ))
-                                        .size(11.5),
-                                    );
-                                }
-                            }
-
-                            // --- Dev Simulator (--mock) ---
-                            if self.is_mock {
-                                ui.add_space(10.0);
-                                ui.separator();
-                                ui.add_space(10.0);
-                                ui.label(
-                                    egui::RichText::new("Dev Simulator (--mock)")
-                                        .size(13.0)
-                                        .strong()
-                                        .color(egui::Color32::from_rgb(235, 120, 120)),
-                                );
-                                ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui.button("Ranked 2v2").clicked() {
-                                        self.simulate_mock_match(11, "DFH Stadium", false);
-                                    }
-                                    if ui.button("Private Match").clicked() {
-                                        self.simulate_mock_match(6, "Mannfield", false);
-                                    }
-                                    if ui.button("LAN / Offline").clicked() {
-                                        self.simulate_mock_match(24, "Beckwith Park", false);
-                                    }
-                                    if ui.button("Replay Playback").clicked() {
-                                        self.simulate_mock_match(11, "DFH Stadium", true);
-                                    }
-                                });
-                                ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui.button("End Match").clicked() {
-                                        let active_info = self
-                                            .active_match
-                                            .as_ref()
-                                            .map(|m| (m.guid.clone(), m.playlist_id));
-                                        let guid = active_info
-                                            .as_ref()
-                                            .map(|(g, _)| g.clone())
-                                            .unwrap_or_default();
-                                        if let Some((ref g, Some(pid))) = active_info
-                                            && classify_playlist(pid)
-                                                == PlaylistCategory::Competitive
-                                        {
-                                            let prev = self.mock_mmr;
-                                            let won = self.mock_match_counter.is_multiple_of(2);
-                                            let next = if won { prev + 9.0 } else { prev - 8.0 };
-                                            self.mock_mmr = next;
-                                            let ts = SystemTime::now()
-                                                .duration_since(UNIX_EPOCH)
-                                                .map(|d| d.as_secs() as i64)
-                                                .unwrap_or(0);
-                                            self.session_tracker.record(SessionMatchResult {
-                                                match_guid: g.clone(),
-                                                playlist_id: pid,
-                                                timestamp: ts,
-                                                won,
-                                                mmr: Some(next),
-                                                prev_mmr: Some(prev),
-                                            });
-                                        }
-                                        self.handle_stats_event(StatsEvent::MatchEnded {
-                                            match_guid: guid,
-                                            winner_team: 0,
+                                            egui::ScrollArea::vertical()
+                                                .auto_shrink([false, false])
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    match self.active_tab {
+                                                        MenuTab::Dashboard => {
+                                                            self.draw_dashboard_page(ui);
+                                                        }
+                                                        MenuTab::AutoSave => {
+                                                            self.draw_autosave_page(ui);
+                                                        }
+                                                        MenuTab::Hud => {
+                                                            self.draw_hud_page(ui);
+                                                        }
+                                                        MenuTab::Settings => {
+                                                            self.draw_settings_page(ui);
+                                                        }
+                                                        MenuTab::Dev => {
+                                                            self.draw_dev_page(ui);
+                                                        }
+                                                    }
+                                                });
                                         });
-                                    }
-                                    if ui.button("No-Contest End").clicked() {
-                                        let guid = self
-                                            .active_match
-                                            .as_ref()
-                                            .map(|m| m.guid.clone())
-                                            .unwrap_or_default();
-                                        self.handle_stats_event(StatsEvent::MatchEnded {
-                                            match_guid: guid,
-                                            winner_team: -1,
-                                        });
-                                    }
-                                    if ui.button("Rage Quit").clicked() {
-                                        self.handle_stats_event(StatsEvent::Disconnected);
-                                    }
-                                });
-                            }
-
-                            // --- Controls & Startup ---
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(10.0);
-                            ui.label(
-                                egui::RichText::new("Overlay Controls & Startup")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(200, 200, 210)),
+                                },
                             );
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label("Menu hotkey:");
-                                for hk in ToggleHotkey::ALL {
-                                    if ui
-                                        .selectable_label(self.toggle_hotkey == hk, hk.label())
-                                        .clicked()
-                                        && self.toggle_hotkey != hk
-                                    {
-                                        self.toggle_hotkey = hk;
-                                        self.tracker.set_hotkey(hk);
-                                        self.persist_settings();
-                                    }
-                                }
-                            });
-                            if ui
-                                .checkbox(&mut self.start_with_windows, "Start with Windows")
-                                .changed()
-                            {
-                                match rl_win32::set_start_with_windows(self.start_with_windows) {
-                                    Ok(()) => {
-                                        self.startup_notice = None;
-                                    }
-                                    Err(err) => {
-                                        self.start_with_windows =
-                                            rl_win32::is_start_with_windows_enabled();
-                                        self.startup_notice = Some(err);
-                                    }
-                                }
-                            }
-                            if let Some(notice) = &self.startup_notice {
-                                ui.label(
-                                    egui::RichText::new(notice)
-                                        .size(11.0)
-                                        .color(egui::Color32::from_rgb(235, 130, 100)),
-                                );
-                            }
-
-                            // --- Widgets ---
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(10.0);
-                            ui.label(
-                                egui::RichText::new("Active Widgets")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(200, 200, 210)),
-                            );
-                            ui.add_space(4.0);
-
-                            let mut widgets_changed = false;
-                            for widget in &mut self.widgets {
-                                let mut enabled = widget.enabled();
-                                if ui.checkbox(&mut enabled, widget.id()).changed() {
-                                    widget.set_enabled(enabled);
-                                    widgets_changed = true;
-                                }
-                            }
-                            if widgets_changed {
-                                self.persist_settings();
-                            }
-                        });
-
-                        ui.add_space(12.0);
-                        ui.horizontal(|ui| {
-                            if ui.button("Quit Overlay").clicked() {
-                                self.tracker.shutdown();
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                            }
                         });
                     });
             });
 
-        if close_menu {
+        if quit_app {
+            self.tracker.shutdown();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if close_menu {
             self.set_interactive(false);
         }
+    }
+
+    fn draw_sidebar(&mut self, ui: &mut egui::Ui, close_menu: &mut bool, quit_app: &mut bool) {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+
+        ui.label(
+            egui::RichText::new("DEENOH'S")
+                .size(11.0)
+                .strong()
+                .color(theme::SKY),
+        );
+        ui.label(
+            egui::RichText::new("RL Overlay")
+                .size(17.5)
+                .strong()
+                .color(theme::TEXT_PRIMARY),
+        );
+
+        ui.add_space(4.0);
+        let (chip_color, chip_text) = if self.stats_connected {
+            (theme::EMERALD, "Connected")
+        } else {
+            (theme::TEXT_MUTED, "Waiting for RL")
+        };
+        theme::status_chip(ui, chip_color, chip_text);
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        let mut tabs = vec![
+            MenuTab::Dashboard,
+            MenuTab::AutoSave,
+            MenuTab::Hud,
+            MenuTab::Settings,
+        ];
+        if self.is_mock {
+            tabs.push(MenuTab::Dev);
+        }
+
+        for tab in tabs {
+            let active = self.active_tab == tab;
+            let (fill, border, text_color) = if active {
+                (
+                    theme::SKY_SOFT,
+                    egui::Stroke::new(1.0, theme::SKY),
+                    theme::SKY,
+                )
+            } else {
+                (
+                    egui::Color32::TRANSPARENT,
+                    egui::Stroke::NONE,
+                    theme::TEXT_SECONDARY,
+                )
+            };
+
+            let btn = egui::Button::new(
+                egui::RichText::new(tab.label())
+                    .size(13.0)
+                    .strong()
+                    .color(text_color),
+            )
+            .fill(fill)
+            .stroke(border)
+            .corner_radius(egui::CornerRadius::same(8))
+            .min_size(egui::vec2(ui.available_width(), 32.0));
+
+            if ui.add(btn).clicked() {
+                self.active_tab = tab;
+            }
+        }
+
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+            let quit_btn = egui::Button::new(
+                egui::RichText::new("Quit Overlay")
+                    .size(12.0)
+                    .color(theme::CORAL),
+            )
+            .fill(egui::Color32::from_rgba_unmultiplied(248, 113, 113, 22))
+            .stroke(egui::Stroke::new(
+                1.0,
+                egui::Color32::from_rgba_unmultiplied(248, 113, 113, 75),
+            ))
+            .corner_radius(egui::CornerRadius::same(8))
+            .min_size(egui::vec2(ui.available_width(), 30.0));
+            if ui.add(quit_btn).clicked() {
+                *quit_app = true;
+            }
+
+            let close_btn = egui::Button::new(
+                egui::RichText::new(format!("Close ({})", self.toggle_hotkey.label()))
+                    .size(12.0)
+                    .color(theme::TEXT_PRIMARY),
+            )
+            .min_size(egui::vec2(ui.available_width(), 30.0));
+            if ui.add(close_btn).clicked() {
+                *close_menu = true;
+            }
+        });
+    }
+
+    fn draw_dashboard_page(&mut self, ui: &mut egui::Ui) {
+        let epic_ready = matches!(self.auth_status, AuthStatus::SignedIn { .. });
+        let stats_ready = self.stats_config.as_ref().is_some_and(|c| c.enabled);
+
+        // Auto-hiding 2-step onboarding card for first-time players.
+        if !epic_ready || !stats_ready {
+            theme::accent_card(ui, theme::SKY, |ui| {
+                ui.horizontal(|ui| {
+                    theme::section_heading(ui, "Quick Setup");
+                    theme::status_chip(ui, theme::SKY, "2 steps");
+                });
+                theme::muted_caption(
+                    ui,
+                    "Complete these once and replays will auto-save after every match.",
+                );
+                ui.add_space(4.0);
+
+                ui.horizontal(|ui| {
+                    if epic_ready {
+                        theme::status_chip(ui, theme::EMERALD, "Done");
+                        ui.label("1. Epic account linked");
+                    } else {
+                        theme::status_chip(ui, theme::AMBER, "Step 1");
+                        ui.label("Link Epic account");
+                        if matches!(
+                            self.auth_status,
+                            AuthStatus::SignedOut | AuthStatus::Error(_)
+                        ) && theme::primary_button(ui, true, "Sign in with Epic").clicked()
+                        {
+                            let _ = self.psynet_tx.send(PsynetCommand::StartDeviceLogin);
+                        }
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    if stats_ready {
+                        theme::status_chip(ui, theme::EMERALD, "Done");
+                        ui.label("2. Rocket League auto-detection enabled");
+                    } else if self.stats_config.is_some() {
+                        theme::status_chip(ui, theme::AMBER, "Step 2");
+                        ui.label("Enable Stats API");
+                        if theme::primary_button(ui, true, "Enable Auto-Setup").clicked() {
+                            self.enable_stats_api_now();
+                        }
+                    } else {
+                        theme::status_chip(ui, theme::AMBER, "Step 2");
+                        theme::muted_caption(
+                            ui,
+                            "Launch Rocket League once so the Documents folder is created.",
+                        );
+                    }
+                });
+
+                if let Some(notice) = &self.config_notice {
+                    ui.label(egui::RichText::new(notice).size(11.5).color(theme::EMERALD));
+                }
+            });
+        }
+
+        // Account & Sync card
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                theme::section_heading(ui, "Epic Account & Replay Sync");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let AuthStatus::SignedIn { ref account_label } = self.auth_status {
+                        theme::status_chip(ui, theme::EMERALD, account_label);
+                    }
+                });
+            });
+
+            match &self.auth_status {
+                AuthStatus::SignedOut => {
+                    theme::muted_caption(
+                        ui,
+                        "Sign in with Epic to pull recent server replays directly from PsyNet.",
+                    );
+                    if theme::primary_button(ui, true, "Sign in with Epic").clicked() {
+                        let _ = self.psynet_tx.send(PsynetCommand::StartDeviceLogin);
+                    }
+                }
+                AuthStatus::WaitingForBrowser(prompt) => {
+                    let url = prompt.verification_url.clone();
+                    let code = prompt.user_code.clone();
+                    ui.label(
+                        egui::RichText::new(format!("Enter code in browser: {code}"))
+                            .size(13.0)
+                            .strong()
+                            .color(theme::AMBER),
+                    );
+                    ui.horizontal(|ui| {
+                        if theme::primary_button(ui, true, "Open Epic Login Page").clicked() {
+                            open_https_url(&url);
+                        }
+                        if ui.button("Copy Code").clicked() {
+                            ui.ctx().copy_text(code);
+                        }
+                    });
+                }
+                AuthStatus::SignedIn { .. } => {
+                    ui.horizontal(|ui| {
+                        let sync_label = if self.is_syncing {
+                            "Syncing…"
+                        } else {
+                            "Sync Now"
+                        };
+                        if theme::primary_button(ui, !self.is_syncing, sync_label).clicked() {
+                            let _ = self.psynet_tx.send(PsynetCommand::SyncNow);
+                        }
+                        if self.folders.tagame_dir.is_some()
+                            && ui.button("Open Replays Folder").clicked()
+                        {
+                            self.open_replays_folder();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Sign Out").clicked() {
+                                let _ = self.psynet_tx.send(PsynetCommand::SignOut);
+                            }
+                        });
+                    });
+                }
+                AuthStatus::Error(err) => {
+                    ui.label(egui::RichText::new(err).size(11.5).color(theme::CORAL));
+                    if theme::primary_button(ui, true, "Retry Epic Login").clicked() {
+                        let _ = self.psynet_tx.send(PsynetCommand::StartDeviceLogin);
+                    }
+                }
+            }
+
+            if let Some(status) = &self.last_sync_status {
+                theme::muted_caption(ui, status);
+            }
+        });
+
+        // Session W/L & MMR Snapshot card
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                theme::section_heading(ui, "Current Session (Competitive)");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Reset Session").clicked() {
+                        self.session_tracker.reset();
+                    }
+                });
+            });
+
+            let (wins, losses) = self.session_tracker.wins_losses();
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{wins}W"))
+                        .size(16.0)
+                        .strong()
+                        .color(theme::EMERALD),
+                );
+                ui.label(egui::RichText::new("—").size(14.0).color(theme::TEXT_MUTED));
+                ui.label(
+                    egui::RichText::new(format!("{losses}L"))
+                        .size(16.0)
+                        .strong()
+                        .color(theme::CORAL),
+                );
+
+                if let Some(pl) = self.session_tracker.last_playlist_summary() {
+                    let delta = pl.delta_mmr.round() as i32;
+                    let (delta_str, delta_color) = if delta > 0 {
+                        (format!("+{delta}"), theme::EMERALD)
+                    } else if delta < 0 {
+                        (format!("{delta}"), theme::CORAL)
+                    } else {
+                        ("±0".to_string(), theme::TEXT_SECONDARY)
+                    };
+                    let mmr_str = pl
+                        .current_mmr
+                        .map(|m| format!(" {}", m.round() as i32))
+                        .unwrap_or_default();
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new(format!("{}{mmr_str}", playlist_label(pl.playlist_id)))
+                            .size(13.0)
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("({delta_str})"))
+                            .size(13.0)
+                            .strong()
+                            .color(delta_color),
+                    );
+                } else {
+                    ui.add_space(8.0);
+                    theme::muted_caption(ui, "No ranked matches recorded this session yet.");
+                }
+            });
+        });
+
+        // Recent Synced Replays card
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                theme::section_heading(
+                    ui,
+                    &format!("Recent Synced Replays ({})", self.recent_replays.len()),
+                );
+            });
+            if self.recent_replays.is_empty() {
+                theme::muted_caption(
+                    ui,
+                    "No replays synced yet. Click Sync Now to fetch recent matches.",
+                );
+            } else {
+                for rec in self.recent_replays.iter().take(5) {
+                    let mode = rec
+                        .playlist_id
+                        .map(playlist_label)
+                        .unwrap_or_else(|| "Online".into());
+                    let map = format_map_name(&rec.map_name);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(mode)
+                                .size(12.0)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("•  {map}"))
+                                .size(12.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{} - {}", rec.score.0, rec.score.1))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(theme::SKY),
+                            );
+                        });
+                    });
+                }
+            }
+        });
+    }
+
+    fn draw_autosave_page(&mut self, ui: &mut egui::Ui) {
+        // Playlist Filters card
+        theme::card(ui, |ui| {
+            theme::section_heading(ui, "Auto-Save Playlist Filters");
+            theme::muted_caption(
+                ui,
+                "Choose which online modes are automatically downloaded.",
+            );
+            ui.add_space(2.0);
+
+            let mut filter_changed = false;
+            ui.horizontal_wrapped(|ui| {
+                if theme::pill_toggle(ui, self.save_filter.competitive, "Competitive").clicked() {
+                    self.save_filter.competitive = !self.save_filter.competitive;
+                    filter_changed = true;
+                }
+                if theme::pill_toggle(ui, self.save_filter.private_matches, "Private Matches")
+                    .clicked()
+                {
+                    self.save_filter.private_matches = !self.save_filter.private_matches;
+                    filter_changed = true;
+                }
+                if theme::pill_toggle(ui, self.save_filter.tournaments, "Tournaments").clicked() {
+                    self.save_filter.tournaments = !self.save_filter.tournaments;
+                    filter_changed = true;
+                }
+                if theme::pill_toggle(ui, self.save_filter.casual, "Casual").clicked() {
+                    self.save_filter.casual = !self.save_filter.casual;
+                    filter_changed = true;
+                }
+                if theme::pill_toggle(ui, self.save_filter.other_online, "Other / LTMs").clicked() {
+                    self.save_filter.other_online = !self.save_filter.other_online;
+                    filter_changed = true;
+                }
+            });
+            filter_changed |= ui
+                .checkbox(
+                    &mut self.save_filter.skip_no_contest,
+                    "Skip cancelled / no-contest matches",
+                )
+                .changed();
+
+            if filter_changed {
+                let _ = self
+                    .psynet_tx
+                    .send(PsynetCommand::UpdateFilter(self.save_filter.clone()));
+                self.persist_settings();
+            }
+        });
+
+        // Sync Timing & Destination Folders card
+        theme::card(ui, |ui| {
+            theme::section_heading(ui, "Sync Timing & Replay Folders");
+            ui.horizontal(|ui| {
+                if theme::pill_toggle(
+                    ui,
+                    self.sync_mode == SyncMode::AfterMatch,
+                    "After Match (15s)",
+                )
+                .clicked()
+                    && self.sync_mode != SyncMode::AfterMatch
+                {
+                    self.sync_mode = SyncMode::AfterMatch;
+                    let _ = self
+                        .psynet_tx
+                        .send(PsynetCommand::UpdateSyncMode(self.sync_mode));
+                    self.persist_settings();
+                }
+                if theme::pill_toggle(
+                    ui,
+                    self.sync_mode == SyncMode::QuietOnGameExit,
+                    "Quiet (On Game Exit)",
+                )
+                .clicked()
+                    && self.sync_mode != SyncMode::QuietOnGameExit
+                {
+                    self.sync_mode = SyncMode::QuietOnGameExit;
+                    let _ = self
+                        .psynet_tx
+                        .send(PsynetCommand::UpdateSyncMode(self.sync_mode));
+                    self.persist_settings();
+                }
+            });
+            if self.sync_mode == SyncMode::QuietOnGameExit {
+                ui.label(
+                    egui::RichText::new(
+                        "Note: Live post-match MMR updates require After Match sync.",
+                    )
+                    .size(11.0)
+                    .color(theme::AMBER),
+                );
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let steam_tag = if self.folders.steam_demos.is_some() {
+                    "Steam (Demos)"
+                } else {
+                    "Steam (not found)"
+                };
+                let epic_tag = if self.folders.epic_demos.is_some() {
+                    "Epic (DemosEpic)"
+                } else {
+                    "Epic (not found)"
+                };
+
+                let mut dest_changed = false;
+                if theme::pill_toggle(ui, self.destinations.save_to_steam, steam_tag).clicked() {
+                    self.destinations.save_to_steam = !self.destinations.save_to_steam;
+                    dest_changed = true;
+                }
+                if theme::pill_toggle(ui, self.destinations.save_to_epic, epic_tag).clicked() {
+                    self.destinations.save_to_epic = !self.destinations.save_to_epic;
+                    dest_changed = true;
+                }
+                if dest_changed {
+                    let _ = self
+                        .psynet_tx
+                        .send(PsynetCommand::UpdateDestinations(self.destinations.clone()));
+                    self.persist_settings();
+                }
+            });
+        });
+
+        // Esports / Scrim Mode card
+        theme::card(ui, |ui| {
+            theme::section_heading(ui, "Esports / Scrim Mode");
+            theme::muted_caption(
+                ui,
+                "Also save readable copies for Private Matches & Custom Tournaments.",
+            );
+
+            let mut scrim_changed = false;
+            scrim_changed |= ui
+                .checkbox(&mut self.scrim.enabled, "Enable Scrim Mode")
+                .changed();
+
+            if self.scrim.enabled {
+                ui.horizontal(|ui| {
+                    ui.label("Opponent / event tag:");
+                    scrim_changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.scrim.session_tag)
+                                .hint_text("e.g. vs_TeamX")
+                                .desired_width(170.0),
+                        )
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Custom folder:");
+                    scrim_changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.scrim.custom_dir)
+                                .hint_text(r"Default: TAGame\Scrims")
+                                .desired_width(240.0),
+                        )
+                        .changed();
+                });
+                if resolve_scrim_base_dir(&self.folders, &self.scrim).is_some()
+                    && ui.button("Open Scrims Folder").clicked()
+                {
+                    self.open_scrims_folder();
+                }
+            }
+
+            if scrim_changed {
+                let _ = self
+                    .psynet_tx
+                    .send(PsynetCommand::UpdateScrim(self.scrim.clone()));
+                self.persist_settings();
+            }
+        });
+    }
+
+    fn draw_hud_page(&mut self, ui: &mut egui::Ui) {
+        // HUD Position & Opacity card
+        theme::card(ui, |ui| {
+            theme::section_heading(ui, "HUD Placement & Transparency");
+            theme::muted_caption(
+                ui,
+                "Anchor pills away from Rocket League's Quick Chat or Boost Meter. Toasts appear on the opposite side.",
+            );
+            ui.add_space(4.0);
+
+            let mut hud_changed = false;
+            ui.horizontal(|ui| {
+                for corner in [HudCorner::TopLeft, HudCorner::TopRight] {
+                    if theme::pill_toggle(ui, self.hud_corner == corner, corner.label()).clicked()
+                        && self.hud_corner != corner
+                    {
+                        self.hud_corner = corner;
+                        hud_changed = true;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                for corner in [HudCorner::BottomLeft, HudCorner::BottomRight] {
+                    if theme::pill_toggle(ui, self.hud_corner == corner, corner.label()).clicked()
+                        && self.hud_corner != corner
+                    {
+                        self.hud_corner = corner;
+                        hud_changed = true;
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Background opacity:");
+                let mut opacity = self.hud_opacity_pct;
+                if ui
+                    .add(egui::Slider::new(&mut opacity, 50..=100).suffix("%"))
+                    .changed()
+                {
+                    self.hud_opacity_pct = opacity;
+                    hud_changed = true;
+                }
+            });
+
+            if hud_changed {
+                self.persist_settings();
+            }
+        });
+
+        // Active Widgets card
+        theme::card(ui, |ui| {
+            theme::section_heading(ui, "Visible HUD Widgets");
+            let mut widgets_changed = false;
+            for widget in &mut self.widgets {
+                let mut enabled = widget.enabled();
+                if ui.checkbox(&mut enabled, widget.id()).changed() {
+                    widget.set_enabled(enabled);
+                    widgets_changed = true;
+                }
+            }
+            if ui
+                .checkbox(
+                    &mut self.show_session_hud_at_zero,
+                    "Show session HUD before first ranked match",
+                )
+                .changed()
+            {
+                widgets_changed = true;
+            }
+            if widgets_changed {
+                self.persist_settings();
+            }
+        });
+    }
+
+    fn draw_settings_page(&mut self, ui: &mut egui::Ui) {
+        // Hotkey & Startup card
+        theme::card(ui, |ui| {
+            theme::section_heading(ui, "Controls & Windows Startup");
+            theme::muted_caption(
+                ui,
+                "Pick a menu toggle key that doesn't conflict with BakkesMod or other tools.",
+            );
+            ui.horizontal_wrapped(|ui| {
+                for hk in ToggleHotkey::ALL {
+                    if theme::pill_toggle(ui, self.toggle_hotkey == hk, hk.label()).clicked()
+                        && self.toggle_hotkey != hk
+                    {
+                        self.toggle_hotkey = hk;
+                        self.tracker.set_hotkey(hk);
+                        self.persist_settings();
+                    }
+                }
+            });
+
+            ui.add_space(4.0);
+            if ui
+                .checkbox(&mut self.start_with_windows, "Start with Windows")
+                .changed()
+            {
+                match rl_win32::set_start_with_windows(self.start_with_windows) {
+                    Ok(()) => self.startup_notice = None,
+                    Err(err) => {
+                        self.start_with_windows = rl_win32::is_start_with_windows_enabled();
+                        self.startup_notice = Some(err);
+                    }
+                }
+            }
+            if let Some(notice) = &self.startup_notice {
+                ui.label(egui::RichText::new(notice).size(11.5).color(theme::CORAL));
+            }
+        });
+
+        // Rocket League Stats API card
+        theme::card(ui, |ui| {
+            theme::section_heading(ui, "Rocket League Stats API");
+            match &self.stats_config {
+                Some(cfg) if cfg.enabled => {
+                    ui.horizontal(|ui| {
+                        theme::status_chip(ui, theme::EMERALD, "Enabled");
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Port {}  •  {} Hz  •  Socket: {}",
+                                cfg.port,
+                                cfg.packet_send_rate,
+                                if self.stats_connected {
+                                    "Connected"
+                                } else {
+                                    "Waiting for RL"
+                                }
+                            ))
+                            .size(12.0)
+                            .color(theme::TEXT_SECONDARY),
+                        );
+                    });
+                }
+                Some(_) => {
+                    theme::muted_caption(ui, "Not yet enabled in TAStatsAPI.ini.");
+                    if theme::primary_button(ui, true, "Enable Auto-Setup").clicked() {
+                        self.enable_stats_api_now();
+                    }
+                }
+                None => {
+                    ui.label(
+                        egui::RichText::new("Rocket League Documents folder not detected.")
+                            .size(12.0)
+                            .color(theme::AMBER),
+                    );
+                }
+            }
+            if let Some(notice) = &self.config_notice {
+                ui.label(egui::RichText::new(notice).size(11.5).color(theme::EMERALD));
+            }
+        });
+    }
+
+    fn draw_dev_page(&mut self, ui: &mut egui::Ui) {
+        theme::card(ui, |ui| {
+            theme::section_heading(ui, "Match Event Simulator (--mock)");
+            theme::muted_caption(
+                ui,
+                "Simulate Rocket League Stats API match lifecycle and ranked MMR updates.",
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Ranked 2v2").clicked() {
+                    self.simulate_mock_match(11, "DFH Stadium", false);
+                }
+                if ui.button("Private Match").clicked() {
+                    self.simulate_mock_match(6, "Mannfield", false);
+                }
+                if ui.button("LAN / Offline").clicked() {
+                    self.simulate_mock_match(24, "Beckwith Park", false);
+                }
+                if ui.button("Replay Playback").clicked() {
+                    self.simulate_mock_match(11, "DFH Stadium", true);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if theme::primary_button(ui, true, "End Match").clicked() {
+                    let active_info = self
+                        .active_match
+                        .as_ref()
+                        .map(|m| (m.guid.clone(), m.playlist_id));
+                    let guid = active_info
+                        .as_ref()
+                        .map(|(g, _)| g.clone())
+                        .unwrap_or_default();
+                    if let Some((ref g, Some(pid))) = active_info
+                        && classify_playlist(pid) == PlaylistCategory::Competitive
+                    {
+                        let prev = self.mock_mmr;
+                        let won = self.mock_match_counter.is_multiple_of(2);
+                        let next = if won { prev + 9.0 } else { prev - 8.0 };
+                        self.mock_mmr = next;
+                        let ts = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        self.session_tracker.record(SessionMatchResult {
+                            match_guid: g.clone(),
+                            playlist_id: pid,
+                            timestamp: ts,
+                            won,
+                            mmr: Some(next),
+                            prev_mmr: Some(prev),
+                        });
+                    }
+                    self.handle_stats_event(StatsEvent::MatchEnded {
+                        match_guid: guid,
+                        winner_team: 0,
+                    });
+                }
+                if ui.button("No-Contest End").clicked() {
+                    let guid = self
+                        .active_match
+                        .as_ref()
+                        .map(|m| m.guid.clone())
+                        .unwrap_or_default();
+                    self.handle_stats_event(StatsEvent::MatchEnded {
+                        match_guid: guid,
+                        winner_team: -1,
+                    });
+                }
+                if ui.button("Rage Quit").clicked() {
+                    self.handle_stats_event(StatsEvent::Disconnected);
+                }
+            });
+        });
+
+        theme::card(ui, |ui| {
+            theme::section_heading(
+                ui,
+                &format!("Pending Auto-Save Queue ({})", self.pending_replays.len()),
+            );
+            if self.pending_replays.is_empty() {
+                theme::muted_caption(ui, "No matches queued yet.");
+            } else {
+                for item in self.pending_replays.iter().rev().take(5) {
+                    let mode = item
+                        .playlist_id
+                        .map(playlist_label)
+                        .unwrap_or_else(|| "Online".into());
+                    let arena = item.arena.as_deref().unwrap_or("Unknown Arena");
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "• {mode} • {arena} ({}-{}) — {}",
+                            item.score.0,
+                            item.score.1,
+                            item.reason.label()
+                        ))
+                        .size(12.0),
+                    );
+                }
+            }
+        });
     }
 }
 
@@ -1389,6 +1654,9 @@ impl eframe::App for OverlayApp {
             let widget_ctx = WidgetContext {
                 target_label,
                 hotkey_label: self.toggle_hotkey.label(),
+                hud_corner: self.hud_corner,
+                hud_opacity_pct: self.hud_opacity_pct,
+                hud_stack_offset: Cell::new(0.0),
                 badge_state: &badge_state,
                 session_hud: Some(&session_hud),
                 active_toast: self.active_toast.as_ref(),

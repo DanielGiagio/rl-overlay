@@ -457,6 +457,30 @@ pub struct ScrimSettings {
     pub session_tag: String,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HudCorner {
+    #[default]
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl HudCorner {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TopLeft => "Top Left",
+            Self::TopRight => "Top Right",
+            Self::BottomLeft => "Bottom Left",
+            Self::BottomRight => "Bottom Right",
+        }
+    }
+}
+
+fn default_hud_opacity_pct() -> u8 {
+    88
+}
+
 /// Persistent user preferences stored in `%LOCALAPPDATA%\rl-overlay\settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -466,6 +490,9 @@ pub struct AppSettings {
     pub destinations: ReplayDestinations,
     pub toggle_hotkey: ToggleHotkey,
     pub scrim: ScrimSettings,
+    pub hud_corner: HudCorner,
+    #[serde(default = "default_hud_opacity_pct")]
+    pub hud_opacity_pct: u8,
     #[serde(default = "default_true")]
     pub show_status_badge: bool,
     #[serde(default = "default_true")]
@@ -484,6 +511,8 @@ impl Default for AppSettings {
             destinations: ReplayDestinations::default(),
             toggle_hotkey: ToggleHotkey::default(),
             scrim: ScrimSettings::default(),
+            hud_corner: HudCorner::default(),
+            hud_opacity_pct: default_hud_opacity_pct(),
             show_status_badge: true,
             show_toasts: true,
             show_session_hud: true,
@@ -604,6 +633,8 @@ mod tests {
                 custom_dir: r"D:\Scrims".into(),
                 session_tag: "vs_G2".into(),
             },
+            hud_corner: HudCorner::BottomLeft,
+            hud_opacity_pct: 75,
             show_status_badge: false,
             show_toasts: true,
             show_session_hud: true,
@@ -624,6 +655,8 @@ mod tests {
         assert!(partial.show_session_hud);
         assert!(!partial.show_session_hud_at_zero);
         assert!(!partial.scrim.enabled);
+        assert_eq!(partial.hud_corner, HudCorner::TopLeft);
+        assert_eq!(partial.hud_opacity_pct, 88);
 
         let _ = fs::remove_dir_all(&dir);
     }

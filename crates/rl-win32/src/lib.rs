@@ -292,10 +292,11 @@ unsafe fn create_tray_window() -> Option<HWND> {
 
 unsafe fn add_tray_icon(hwnd: HWND) -> Option<NOTIFYICONDATAW> {
     let mut tip = [0u16; 128];
-    for (dst, src) in tip
-        .iter_mut()
-        .zip("RL Replay Overlay".encode_utf16().chain(std::iter::once(0)))
-    {
+    for (dst, src) in tip.iter_mut().zip(
+        "Deenoh's RL Overlay"
+            .encode_utf16()
+            .chain(std::iter::once(0)),
+    ) {
         *dst = src;
     }
 
@@ -323,7 +324,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
         let open_label = to_wide_null("Open Controls");
         let sync_label = to_wide_null("Sync Replays Now");
         let folder_label = to_wide_null("Open Replays Folder");
-        let quit_label = to_wide_null("Quit RL Overlay");
+        let quit_label = to_wide_null("Quit Deenoh's RL Overlay");
 
         let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_MENU, PCWSTR(open_label.as_ptr()));
         let _ = AppendMenuW(menu, MF_STRING, IDM_SYNC_NOW, PCWSTR(sync_label.as_ptr()));

@@ -2,7 +2,7 @@ fn main() {
     #[cfg(target_os = "windows")]
     {
         let mut res = winresource::WindowsResource::new();
-        res.set("ProductName", "RL Replay Overlay");
+        res.set("ProductName", "Deenoh's RL Overlay");
         res.set(
             "FileDescription",
             "EAC-safe external Rocket League overlay and automatic replay saver",
