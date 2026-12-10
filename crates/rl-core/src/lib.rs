@@ -1,6 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -200,11 +201,21 @@ pub struct MatchSnapshot {
 pub enum StatsEvent {
     Connected,
     Disconnected,
-    MatchCreated { match_guid: String },
+    MatchCreated {
+        match_guid: String,
+    },
     MatchStateUpdated(MatchSnapshot),
-    MatchEnded { match_guid: String, winner_team: i32 },
-    MatchDestroyed { match_guid: String },
-    ReplaySavedLocally { match_guid: String, file_name: String },
+    MatchEnded {
+        match_guid: String,
+        winner_team: i32,
+    },
+    MatchDestroyed {
+        match_guid: String,
+    },
+    ReplaySavedLocally {
+        match_guid: String,
+        file_name: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,6 +266,7 @@ pub enum PsynetCommand {
     UpdateDestinations(ReplayDestinations),
     UpdateSyncMode(SyncMode),
     UpdateFilter(AutoSaveFilter),
+    UpdateScrim(ScrimSettings),
     MarkSavedLocally(String),
     NotifyMatchQueued,
     NotifyGameLaunched,
@@ -270,6 +282,124 @@ pub struct SyncedReplayRecord {
     pub timestamp: i64,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionMatchResult {
+    pub match_guid: String,
+    pub playlist_id: i32,
+    pub timestamp: i64,
+    pub won: bool,
+    pub mmr: Option<f64>,
+    pub prev_mmr: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionPlaylistSummary {
+    pub playlist_id: i32,
+    pub current_mmr: Option<f64>,
+    pub delta_mmr: f64,
+}
+
+/// Tracks Competitive W/L and cumulative MMR delta for the current play session.
+#[derive(Debug, Clone)]
+pub struct SessionTracker {
+    started_at_unix: i64,
+    matches: HashMap<String, SessionMatchResult>,
+}
+
+impl Default for SessionTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SessionTracker {
+    pub fn new() -> Self {
+        Self::with_start_timestamp(now_unix_secs())
+    }
+
+    pub fn with_start_timestamp(started_at_unix: i64) -> Self {
+        Self {
+            started_at_unix,
+            matches: HashMap::new(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.started_at_unix = now_unix_secs();
+        self.matches.clear();
+    }
+
+    pub fn record(&mut self, item: SessionMatchResult) {
+        if classify_playlist(item.playlist_id) != PlaylistCategory::Competitive {
+            return;
+        }
+        if item.timestamp < self.started_at_unix {
+            return;
+        }
+        let key = item.match_guid.to_ascii_uppercase();
+        if key.is_empty() {
+            return;
+        }
+        self.matches.insert(key, item);
+    }
+
+    pub fn record_batch(&mut self, items: impl IntoIterator<Item = SessionMatchResult>) {
+        for item in items {
+            self.record(item);
+        }
+    }
+
+    pub fn wins_losses(&self) -> (u32, u32) {
+        let mut wins = 0u32;
+        let mut losses = 0u32;
+        for m in self.matches.values() {
+            if m.won {
+                wins += 1;
+            } else {
+                losses += 1;
+            }
+        }
+        (wins, losses)
+    }
+
+    pub fn total_matches(&self) -> usize {
+        self.matches.len()
+    }
+
+    /// Returns the most recently played Competitive playlist this session along with
+    /// its latest MMR and cumulative session MMR delta.
+    pub fn last_playlist_summary(&self) -> Option<SessionPlaylistSummary> {
+        let latest = self.matches.values().max_by_key(|m| m.timestamp)?;
+        let playlist_id = latest.playlist_id;
+
+        let mut playlist_matches: Vec<&SessionMatchResult> = self
+            .matches
+            .values()
+            .filter(|m| m.playlist_id == playlist_id)
+            .collect();
+        playlist_matches.sort_by_key(|m| m.timestamp);
+
+        let current_mmr = playlist_matches.iter().rev().find_map(|m| m.mmr);
+        let delta_mmr: f64 = playlist_matches
+            .iter()
+            .filter_map(|m| Some(m.mmr? - m.prev_mmr?))
+            .sum();
+
+        Some(SessionPlaylistSummary {
+            playlist_id,
+            current_mmr,
+            delta_mmr,
+        })
+    }
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 #[derive(Debug, Clone)]
 pub enum PsynetEvent {
     AuthChanged(AuthStatus),
@@ -280,6 +410,7 @@ pub enum PsynetEvent {
         errors: Vec<String>,
     },
     RecentReplaysUpdated(Vec<SyncedReplayRecord>),
+    SessionMatchesObserved(Vec<SessionMatchResult>),
 }
 
 #[derive(Debug, Clone)]
@@ -318,6 +449,14 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScrimSettings {
+    pub enabled: bool,
+    pub custom_dir: String,
+    pub session_tag: String,
+}
+
 /// Persistent user preferences stored in `%LOCALAPPDATA%\rl-overlay\settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -326,10 +465,15 @@ pub struct AppSettings {
     pub sync_mode: SyncMode,
     pub destinations: ReplayDestinations,
     pub toggle_hotkey: ToggleHotkey,
+    pub scrim: ScrimSettings,
     #[serde(default = "default_true")]
     pub show_status_badge: bool,
     #[serde(default = "default_true")]
     pub show_toasts: bool,
+    #[serde(default = "default_true")]
+    pub show_session_hud: bool,
+    #[serde(default)]
+    pub show_session_hud_at_zero: bool,
 }
 
 impl Default for AppSettings {
@@ -339,8 +483,11 @@ impl Default for AppSettings {
             sync_mode: SyncMode::default(),
             destinations: ReplayDestinations::default(),
             toggle_hotkey: ToggleHotkey::default(),
+            scrim: ScrimSettings::default(),
             show_status_badge: true,
             show_toasts: true,
+            show_session_hud: true,
+            show_session_hud_at_zero: false,
         }
     }
 }
@@ -452,8 +599,15 @@ mod tests {
                 save_to_epic: true,
             },
             toggle_hotkey: ToggleHotkey::F8,
+            scrim: ScrimSettings {
+                enabled: true,
+                custom_dir: r"D:\Scrims".into(),
+                session_tag: "vs_G2".into(),
+            },
             show_status_badge: false,
             show_toasts: true,
+            show_session_hud: true,
+            show_session_hud_at_zero: true,
         };
 
         custom.save(&path).expect("settings save should succeed");
@@ -467,7 +621,61 @@ mod tests {
         assert!(partial.save_filter.competitive);
         assert!(partial.show_status_badge);
         assert!(partial.show_toasts);
+        assert!(partial.show_session_hud);
+        assert!(!partial.show_session_hud_at_zero);
+        assert!(!partial.scrim.enabled);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_tracker_counts_competitive_only_and_sums_mmr_delta() {
+        let mut tracker = SessionTracker::with_start_timestamp(1_000);
+
+        // Before session start -> ignored.
+        tracker.record(SessionMatchResult {
+            match_guid: "OLD".into(),
+            playlist_id: 11,
+            timestamp: 900,
+            won: true,
+            mmr: Some(1400.0),
+            prev_mmr: Some(1391.0),
+        });
+
+        // Casual match -> ignored.
+        tracker.record(SessionMatchResult {
+            match_guid: "CAS".into(),
+            playlist_id: 2,
+            timestamp: 1_100,
+            won: true,
+            mmr: Some(1500.0),
+            prev_mmr: Some(1490.0),
+        });
+
+        // Two Ranked 2v2 matches during session.
+        tracker.record(SessionMatchResult {
+            match_guid: "M1".into(),
+            playlist_id: 11,
+            timestamp: 1_200,
+            won: true,
+            mmr: Some(1410.0),
+            prev_mmr: Some(1400.0),
+        });
+        tracker.record(SessionMatchResult {
+            match_guid: "M2".into(),
+            playlist_id: 11,
+            timestamp: 1_500,
+            won: false,
+            mmr: Some(1402.0),
+            prev_mmr: Some(1410.0),
+        });
+
+        assert_eq!(tracker.wins_losses(), (1, 1));
+        let summary = tracker
+            .last_playlist_summary()
+            .expect("should summarize 2v2");
+        assert_eq!(summary.playlist_id, 11);
+        assert_eq!(summary.current_mmr, Some(1402.0));
+        assert!((summary.delta_mmr - 2.0).abs() < 1e-6);
     }
 }

@@ -15,6 +15,7 @@ use windows::Win32::System::Registry::{
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
@@ -438,10 +439,9 @@ fn refresh_target() {
         });
 
         state.target_hwnd = hwnd;
-        state.shared_hwnd.store(
-            hwnd.map(|h| h.0 as isize).unwrap_or(0),
-            Ordering::Relaxed,
-        );
+        state
+            .shared_hwnd
+            .store(hwnd.map(|h| h.0 as isize).unwrap_or(0), Ordering::Relaxed);
 
         let next = hwnd.and_then(query_target_state);
         if next != state.last_emitted {
@@ -568,15 +568,8 @@ pub fn is_start_with_windows_enabled() -> bool {
         {
             return false;
         }
-        let exists = RegQueryValueExW(
-            hkey,
-            PCWSTR(value_name.as_ptr()),
-            None,
-            None,
-            None,
-            None,
-        )
-        .is_ok();
+        let exists =
+            RegQueryValueExW(hkey, PCWSTR(value_name.as_ptr()), None, None, None, None).is_ok();
         let _ = RegCloseKey(hkey);
         exists
     }
@@ -605,9 +598,15 @@ pub fn set_start_with_windows(enabled: bool) -> Result<(), String> {
             let command = format!("\"{}\"", exe.display());
             let wide = to_wide_null(&command);
             let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
-            RegSetValueExW(hkey, PCWSTR(value_name.as_ptr()), Some(0), REG_SZ, Some(bytes))
-                .ok()
-                .map_err(|e| format!("failed to enable startup entry: {e}"))
+            RegSetValueExW(
+                hkey,
+                PCWSTR(value_name.as_ptr()),
+                Some(0),
+                REG_SZ,
+                Some(bytes),
+            )
+            .ok()
+            .map_err(|e| format!("failed to enable startup entry: {e}"))
         } else {
             let err = RegDeleteValueW(hkey, PCWSTR(value_name.as_ptr()));
             if err.is_ok() || err == ERROR_FILE_NOT_FOUND {
@@ -619,5 +618,21 @@ pub fn set_start_with_windows(enabled: bool) -> Result<(), String> {
 
         let _ = RegCloseKey(hkey);
         result
+    }
+}
+
+/// Returns the current Windows local timezone offset from UTC in seconds
+/// (e.g., `-18000` for EST / UTC-5).
+pub fn local_utc_offset_secs() -> i64 {
+    unsafe {
+        let mut tzi = TIME_ZONE_INFORMATION::default();
+        let state = GetTimeZoneInformation(&mut tzi);
+        let extra_bias = match state {
+            1 => tzi.StandardBias,
+            2 => tzi.DaylightBias,
+            _ => 0,
+        };
+        // Windows Bias is defined as UTC = local + Bias (in minutes).
+        -((tzi.Bias + extra_bias) as i64) * 60
     }
 }

@@ -13,15 +13,34 @@ pub struct ToastMessage {
 #[derive(Debug, Clone)]
 pub enum BadgeState {
     Offline,
-    Armed { queued_count: usize },
-    Recording { mode_label: String, score: (i32, i32) },
-    IgnoredSession { reason: String },
+    Armed {
+        queued_count: usize,
+    },
+    Recording {
+        mode_label: String,
+        score: (i32, i32),
+    },
+    IgnoredSession {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionHudData {
+    pub wins: u32,
+    pub losses: u32,
+    pub playlist_label: Option<String>,
+    pub current_mmr: Option<f64>,
+    pub delta_mmr: f64,
+    pub show_at_zero: bool,
+    pub is_mock: bool,
 }
 
 pub struct WidgetContext<'a> {
     pub target_label: &'a str,
     pub hotkey_label: &'a str,
     pub badge_state: &'a BadgeState,
+    pub session_hud: Option<&'a SessionHudData>,
     pub active_toast: Option<&'a ToastMessage>,
 }
 
@@ -179,6 +198,123 @@ impl OverlayWidget for ToastWidget {
                                 .size(11.5)
                                 .color(egui::Color32::from_rgb(185, 185, 195)),
                         );
+                    });
+            });
+    }
+}
+
+pub struct SessionHudWidget {
+    pub enabled: bool,
+}
+
+impl Default for SessionHudWidget {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl OverlayWidget for SessionHudWidget {
+    fn id(&self) -> &'static str {
+        "Session W/L & MMR HUD"
+    }
+
+    fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    fn draw(&mut self, ctx: &egui::Context, state: &WidgetContext<'_>) {
+        let Some(data) = state.session_hud else {
+            return;
+        };
+
+        let total = data.wins + data.losses;
+        if total == 0 && !data.show_at_zero && !data.is_mock {
+            return;
+        }
+
+        let delta_rounded = data.delta_mmr.round() as i32;
+        let (delta_text, delta_color) = if delta_rounded > 0 {
+            (
+                format!("+{delta_rounded}"),
+                egui::Color32::from_rgb(65, 210, 115),
+            )
+        } else if delta_rounded < 0 {
+            (
+                format!("{delta_rounded}"),
+                egui::Color32::from_rgb(235, 95, 95),
+            )
+        } else {
+            ("±0".to_string(), egui::Color32::from_rgb(165, 165, 180))
+        };
+
+        egui::Area::new(egui::Id::unique("session_hud_widget"))
+            .anchor(egui::Align2::LEFT_TOP, [20.0, 82.0])
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgba_unmultiplied(15, 15, 19, 220))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        egui::Color32::from_rgba_unmultiplied(120, 120, 140, 140),
+                    ))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("SESSION")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(175, 175, 190)),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("{}W", data.wins))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(65, 210, 115)),
+                            );
+                            ui.label(
+                                egui::RichText::new("-")
+                                    .size(12.0)
+                                    .color(egui::Color32::from_rgb(150, 150, 165)),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("{}L", data.losses))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(235, 95, 95)),
+                            );
+                        });
+
+                        if let Some(playlist) = &data.playlist_label {
+                            ui.horizontal(|ui| {
+                                let mmr_part = data
+                                    .current_mmr
+                                    .map(|m| format!("{playlist}: {}", m.round() as i32))
+                                    .unwrap_or_else(|| playlist.clone());
+                                ui.label(
+                                    egui::RichText::new(mmr_part)
+                                        .size(11.0)
+                                        .color(egui::Color32::from_rgb(210, 210, 220)),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("({delta_text})"))
+                                        .size(11.0)
+                                        .strong()
+                                        .color(delta_color),
+                                );
+                            });
+                        } else {
+                            ui.label(
+                                egui::RichText::new("Waiting for ranked match")
+                                    .size(10.5)
+                                    .color(egui::Color32::from_rgb(150, 150, 165)),
+                            );
+                        }
                     });
             });
     }

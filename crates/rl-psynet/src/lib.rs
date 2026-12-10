@@ -3,12 +3,15 @@ pub mod epic;
 pub mod storage;
 pub mod worker;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use reqwest::Client;
-use rl_core::{AutoSaveFilter, PlaylistCategory, SyncedReplayRecord, classify_playlist};
-use storage::{ReplayIndex, write_replay_to_targets};
+use rl_core::{
+    AutoSaveFilter, PlaylistCategory, ScrimSettings, SessionMatchResult, SyncedReplayRecord,
+    classify_playlist,
+};
+use storage::{ReplayIndex, is_scrim_playlist, write_replay_to_targets, write_scrim_copy};
 
 /// A match record returned by PsyNet's `Matches/GetMatchHistory v1`.
 #[derive(Debug, Clone)]
@@ -19,6 +22,7 @@ pub struct RemoteMatchReplay {
     pub map_name: String,
     pub score: (i32, i32),
     pub timestamp: i64,
+    pub session_result: Option<SessionMatchResult>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -85,12 +89,17 @@ pub async fn download_replay_bytes(client: &Client, url: &str) -> Result<Vec<u8>
 }
 
 /// Downloads all unsaved matches allowed by `filter` from PsyNet history into the configured
-/// `Demos` / `DemosEpic` folders.
+/// `Demos` / `DemosEpic` folders, plus an optional human-readable Scrim copy for Private Matches
+/// and Custom Tournaments when `scrim.enabled` is true.
+#[allow(clippy::too_many_arguments)]
 pub async fn sync_replays(
     client: &Client,
     matches: &[RemoteMatchReplay],
     targets: &[PathBuf],
     filter: &AutoSaveFilter,
+    scrim: &ScrimSettings,
+    scrim_base_dir: Option<&Path>,
+    utc_offset_secs: i64,
     index: &mut ReplayIndex,
 ) -> SyncSummary {
     let mut summary = SyncSummary::default();
@@ -135,6 +144,22 @@ pub async fn sync_replays(
                         score: entry.score,
                         timestamp: entry.timestamp,
                     };
+                    if scrim.enabled
+                        && is_scrim_playlist(entry.playlist_id)
+                        && let Some(scrim_dir) = scrim_base_dir
+                        && let Err(err) = write_scrim_copy(
+                            scrim_dir,
+                            &scrim.session_tag,
+                            &record,
+                            utc_offset_secs,
+                            &bytes,
+                        )
+                    {
+                        summary
+                            .failed
+                            .push((entry.match_guid.clone(), format!("scrim copy error: {err}")));
+                    }
+
                     if let Err(err) = index.record_synced(record) {
                         summary
                             .failed
@@ -168,7 +193,8 @@ mod tests {
 
     #[test]
     fn honors_auto_save_filter_and_saved_index() {
-        let dir = std::env::temp_dir().join(format!("rl_overlay_filter_test_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rl_overlay_filter_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut index = ReplayIndex::load_or_default(dir.join("index.json"));
         index.mark_saved("SAVED-1").unwrap();
@@ -186,6 +212,7 @@ mod tests {
             map_name: "Stadium_P".into(),
             score: (3, 1),
             timestamp: 100,
+            session_result: None,
         };
         let casual = RemoteMatchReplay {
             match_guid: "CASUAL-1".into(),
@@ -194,6 +221,7 @@ mod tests {
             map_name: "Park_P".into(),
             score: (2, 2),
             timestamp: 101,
+            session_result: None,
         };
         let already_saved = RemoteMatchReplay {
             match_guid: "saved-1".into(),
@@ -202,6 +230,7 @@ mod tests {
             map_name: "UtopiaStadium_P".into(),
             score: (1, 0),
             timestamp: 102,
+            session_result: None,
         };
 
         assert_eq!(

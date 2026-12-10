@@ -6,28 +6,30 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use rl_core::{
     AppEvent, AppSettings, AuthStatus, AutoSaveFilter, MatchSnapshot, PendingReplay,
     PlaylistCategory, PsynetCommand, PsynetEvent, ReplayDestinations, SaveTriggerReason,
-    StatsEvent, SyncMode, SyncedReplayRecord, TargetSpec, TargetState, ToggleHotkey, Win32Event,
-    classify_playlist, playlist_label,
+    ScrimSettings, SessionMatchResult, SessionTracker, StatsEvent, SyncMode, SyncedReplayRecord,
+    TargetSpec, TargetState, ToggleHotkey, Win32Event, classify_playlist, playlist_label,
 };
-use rl_psynet::storage::ReplayFolders;
+use rl_psynet::storage::{ReplayFolders, resolve_scrim_base_dir};
 use rl_stats::config::{self, StatsApiConfigStatus};
 use rl_win32::TrackerHandle;
 use tokio::sync::mpsc::UnboundedSender;
 use widgets::{
-    BadgeState, OverlayWidget, StatusBadgeWidget, ToastMessage, ToastWidget, WidgetContext,
+    BadgeState, OverlayWidget, SessionHudData, SessionHudWidget, StatusBadgeWidget, ToastMessage,
+    ToastWidget, WidgetContext,
 };
 
 fn main() -> eframe::Result {
     let target = parse_target_arg();
     let is_mock = target == TargetSpec::Mock;
     let known_documents = rl_win32::documents_dir();
+    let local_utc_offset_secs = rl_win32::local_utc_offset_secs();
     let settings_path = AppSettings::default_path();
     let initial_settings = AppSettings::load_or_default(&settings_path);
     let stats_config = config::inspect_config_with_documents(known_documents.as_deref());
@@ -97,6 +99,7 @@ fn main() -> eframe::Result {
             runtime.spawn(rl_psynet::worker::run_psynet_worker(
                 known_documents.clone(),
                 initial_settings.clone(),
+                local_utc_offset_secs,
                 psynet_rx,
                 move |event| {
                     let _ = psynet_event_tx.send(AppEvent::Psynet(event));
@@ -222,6 +225,10 @@ struct OverlayApp {
     auth_status: AuthStatus,
     sync_mode: SyncMode,
     destinations: ReplayDestinations,
+    scrim: ScrimSettings,
+    show_session_hud_at_zero: bool,
+    session_tracker: SessionTracker,
+    mock_mmr: f64,
     folders: ReplayFolders,
     is_syncing: bool,
     last_sync_status: Option<String>,
@@ -275,6 +282,10 @@ impl OverlayApp {
             auth_status: AuthStatus::SignedOut,
             sync_mode: initial_settings.sync_mode,
             destinations: initial_settings.destinations,
+            scrim: initial_settings.scrim,
+            show_session_hud_at_zero: initial_settings.show_session_hud_at_zero,
+            session_tracker: SessionTracker::new(),
+            mock_mmr: 1450.0,
             folders,
             is_syncing: false,
             last_sync_status: None,
@@ -285,31 +296,37 @@ impl OverlayApp {
                 Box::new(ToastWidget {
                     enabled: initial_settings.show_toasts,
                 }),
+                Box::new(SessionHudWidget {
+                    enabled: initial_settings.show_session_hud,
+                }),
             ],
         }
     }
 
     fn persist_settings(&self) {
-        let show_status_badge = self
-            .widgets
-            .first()
-            .map(|w| w.enabled())
-            .unwrap_or(true);
-        let show_toasts = self
-            .widgets
-            .get(1)
-            .map(|w| w.enabled())
-            .unwrap_or(true);
+        let show_status_badge = self.widgets.first().map(|w| w.enabled()).unwrap_or(true);
+        let show_toasts = self.widgets.get(1).map(|w| w.enabled()).unwrap_or(true);
+        let show_session_hud = self.widgets.get(2).map(|w| w.enabled()).unwrap_or(true);
         let snapshot = AppSettings {
             save_filter: self.save_filter.clone(),
             sync_mode: self.sync_mode,
             destinations: self.destinations.clone(),
             toggle_hotkey: self.toggle_hotkey,
+            scrim: self.scrim.clone(),
             show_status_badge,
             show_toasts,
+            show_session_hud,
+            show_session_hud_at_zero: self.show_session_hud_at_zero,
         };
         if let Err(err) = snapshot.save(&self.settings_path) {
             eprintln!("[rl-app] failed to save settings: {err}");
+        }
+    }
+
+    fn open_scrims_folder(&self) {
+        if let Some(dir) = resolve_scrim_base_dir(&self.folders, &self.scrim) {
+            let _ = std::fs::create_dir_all(&dir);
+            open_folder_in_explorer(&dir);
         }
     }
 
@@ -583,6 +600,9 @@ impl OverlayApp {
             PsynetEvent::RecentReplaysUpdated(list) => {
                 self.recent_replays = list;
             }
+            PsynetEvent::SessionMatchesObserved(results) => {
+                self.session_tracker.record_batch(results);
+            }
         }
     }
 
@@ -611,6 +631,7 @@ impl OverlayApp {
                     if was_absent && next.is_some() && !self.is_mock {
                         self.folders =
                             ReplayFolders::discover_with_documents(self.known_documents.as_deref());
+                        self.session_tracker.reset();
                         let _ = self.psynet_tx.send(PsynetCommand::NotifyGameLaunched);
                     }
 
@@ -812,6 +833,15 @@ impl OverlayApp {
                                     self.persist_settings();
                                 }
                             });
+                            if self.sync_mode == SyncMode::QuietOnGameExit {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Note: Live post-match MMR updates require After Match sync.",
+                                    )
+                                    .size(10.5)
+                                    .color(egui::Color32::from_rgb(160, 160, 175)),
+                                );
+                            }
 
                             ui.horizontal(|ui| {
                                 ui.label("Save to:");
@@ -881,6 +911,104 @@ impl OverlayApp {
                                         .size(11.5),
                                     );
                                 }
+                            }
+
+                            // --- Session W/L & MMR ---
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Session W/L & MMR Tracker")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(200, 200, 210)),
+                                );
+                                if ui.button("Reset Session").clicked() {
+                                    self.session_tracker.reset();
+                                }
+                            });
+                            let (wins, losses) = self.session_tracker.wins_losses();
+                            let session_summary =
+                                if let Some(pl) = self.session_tracker.last_playlist_summary() {
+                                    let delta = pl.delta_mmr.round() as i32;
+                                    let sign = if delta > 0 { "+" } else { "" };
+                                    let mmr_str = pl
+                                        .current_mmr
+                                        .map(|m| format!(" {}", m.round() as i32))
+                                        .unwrap_or_default();
+                                    format!(
+                                        "{wins}W - {losses}L  •  {}{mmr_str} ({sign}{delta})",
+                                        playlist_label(pl.playlist_id)
+                                    )
+                                } else {
+                                    format!("{wins}W - {losses}L  •  No ranked matches yet")
+                                };
+                            ui.label(
+                                egui::RichText::new(session_summary)
+                                    .size(11.5)
+                                    .color(egui::Color32::from_rgb(175, 175, 190)),
+                            );
+                            if ui
+                                .checkbox(
+                                    &mut self.show_session_hud_at_zero,
+                                    "Show session HUD before first ranked match",
+                                )
+                                .changed()
+                            {
+                                self.persist_settings();
+                            }
+
+                            // --- Esports / Scrim Mode ---
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new("Esports / Scrim Mode")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(200, 200, 210)),
+                            );
+                            ui.add_space(4.0);
+                            let mut scrim_changed = false;
+                            scrim_changed |= ui
+                                .checkbox(
+                                    &mut self.scrim.enabled,
+                                    "Save extra readable copies for Private Matches & Custom Tournaments",
+                                )
+                                .changed();
+                            if self.scrim.enabled {
+                                ui.horizontal(|ui| {
+                                    ui.label("Opponent / event tag:");
+                                    scrim_changed |= ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut self.scrim.session_tag)
+                                                .hint_text("e.g. vs_TeamX")
+                                                .desired_width(150.0),
+                                        )
+                                        .changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Custom folder:");
+                                    scrim_changed |= ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut self.scrim.custom_dir)
+                                                .hint_text(r"Default: TAGame\Scrims")
+                                                .desired_width(210.0),
+                                        )
+                                        .changed();
+                                });
+                                if resolve_scrim_base_dir(&self.folders, &self.scrim).is_some()
+                                    && ui.button("Open Scrims Folder").clicked()
+                                {
+                                    self.open_scrims_folder();
+                                }
+                            }
+                            if scrim_changed {
+                                let _ = self
+                                    .psynet_tx
+                                    .send(PsynetCommand::UpdateScrim(self.scrim.clone()));
+                                self.persist_settings();
                             }
 
                             // --- Stats API Setup ---
@@ -1065,11 +1193,35 @@ impl OverlayApp {
                                 ui.add_space(4.0);
                                 ui.horizontal_wrapped(|ui| {
                                     if ui.button("End Match").clicked() {
-                                        let guid = self
+                                        let active_info = self
                                             .active_match
                                             .as_ref()
-                                            .map(|m| m.guid.clone())
+                                            .map(|m| (m.guid.clone(), m.playlist_id));
+                                        let guid = active_info
+                                            .as_ref()
+                                            .map(|(g, _)| g.clone())
                                             .unwrap_or_default();
+                                        if let Some((ref g, Some(pid))) = active_info
+                                            && classify_playlist(pid)
+                                                == PlaylistCategory::Competitive
+                                        {
+                                            let prev = self.mock_mmr;
+                                            let won = self.mock_match_counter.is_multiple_of(2);
+                                            let next = if won { prev + 9.0 } else { prev - 8.0 };
+                                            self.mock_mmr = next;
+                                            let ts = SystemTime::now()
+                                                .duration_since(UNIX_EPOCH)
+                                                .map(|d| d.as_secs() as i64)
+                                                .unwrap_or(0);
+                                            self.session_tracker.record(SessionMatchResult {
+                                                match_guid: g.clone(),
+                                                playlist_id: pid,
+                                                timestamp: ts,
+                                                won,
+                                                mmr: Some(next),
+                                                prev_mmr: Some(prev),
+                                            });
+                                        }
                                         self.handle_stats_event(StatsEvent::MatchEnded {
                                             match_guid: guid,
                                             winner_team: 0,
@@ -1217,11 +1369,28 @@ impl eframe::App for OverlayApp {
                 TargetSpec::Mock => "Mock Mode",
             };
             let badge_state = self.compute_badge_state();
+            let (wins, losses) = self.session_tracker.wins_losses();
+            let playlist_summary = self.session_tracker.last_playlist_summary();
+            let session_hud = SessionHudData {
+                wins,
+                losses,
+                playlist_label: playlist_summary
+                    .as_ref()
+                    .map(|p| playlist_label(p.playlist_id)),
+                current_mmr: playlist_summary.as_ref().and_then(|p| p.current_mmr),
+                delta_mmr: playlist_summary
+                    .as_ref()
+                    .map(|p| p.delta_mmr)
+                    .unwrap_or(0.0),
+                show_at_zero: self.show_session_hud_at_zero,
+                is_mock: self.is_mock,
+            };
 
             let widget_ctx = WidgetContext {
                 target_label,
                 hotkey_label: self.toggle_hotkey.label(),
                 badge_state: &badge_state,
+                session_hud: Some(&session_hud),
                 active_toast: self.active_toast.as_ref(),
             };
 

@@ -3,12 +3,12 @@ use std::time::Duration;
 
 use rl_core::{
     AppSettings, AuthStatus, AutoSaveFilter, PsynetCommand, PsynetEvent, ReplayDestinations,
-    SyncMode,
+    ScrimSettings, SyncMode,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::Instant;
 
-use crate::storage::{ReplayFolders, ReplayIndex};
+use crate::storage::{ReplayFolders, ReplayIndex, resolve_scrim_base_dir};
 use crate::{build_http_client, epic, sync_replays};
 
 const AFTER_MATCH_DELAY: Duration = Duration::from_secs(15);
@@ -27,6 +27,7 @@ fn schedule_after_cooldown(desired: Instant, ban_until: Option<Instant>) -> Inst
 pub async fn run_psynet_worker(
     known_documents: Option<PathBuf>,
     initial_settings: AppSettings,
+    local_utc_offset_secs: i64,
     mut cmd_rx: UnboundedReceiver<PsynetCommand>,
     on_event: impl Fn(PsynetEvent) + Send + Sync + 'static,
 ) {
@@ -43,6 +44,7 @@ pub async fn run_psynet_worker(
     let mut destinations = initial_settings.destinations;
     let mut sync_mode = initial_settings.sync_mode;
     let mut save_filter = initial_settings.save_filter;
+    let mut scrim = initial_settings.scrim;
     let mut has_pending_matches = false;
     let mut waiting_for_game_update = false;
     let mut login_ban_until: Option<Instant> = None;
@@ -75,6 +77,9 @@ pub async fn run_psynet_worker(
                     }
                     PsynetCommand::UpdateFilter(next) => {
                         save_filter = next;
+                    }
+                    PsynetCommand::UpdateScrim(next) => {
+                        scrim = next;
                     }
                     PsynetCommand::MarkSavedLocally(guid) => {
                         if !guid.is_empty() {
@@ -175,6 +180,8 @@ pub async fn run_psynet_worker(
                             &folders,
                             &destinations,
                             &save_filter,
+                            &scrim,
+                            local_utc_offset_secs,
                             &mut index,
                             &mut has_pending_matches,
                             &mut waiting_for_game_update,
@@ -209,6 +216,8 @@ pub async fn run_psynet_worker(
                         &folders,
                         &destinations,
                         &save_filter,
+                        &scrim,
+                        local_utc_offset_secs,
                         &mut index,
                         &mut has_pending_matches,
                         &mut waiting_for_game_update,
@@ -231,6 +240,8 @@ async fn execute_sync(
     folders: &ReplayFolders,
     destinations: &ReplayDestinations,
     save_filter: &AutoSaveFilter,
+    scrim: &ScrimSettings,
+    local_utc_offset_secs: i64,
     index: &mut ReplayIndex,
     has_pending_matches: &mut bool,
     waiting_for_game_update: &mut bool,
@@ -241,11 +252,29 @@ async fn execute_sync(
     on_event(PsynetEvent::SyncStarted);
 
     let targets = folders.active_targets(destinations);
+    let scrim_base = resolve_scrim_base_dir(folders, scrim);
     match epic::fetch_recent_matches(client, known_documents).await {
         Ok(matches) => {
             *waiting_for_game_update = false;
             *login_ban_until = None;
-            let summary = sync_replays(client, &matches, &targets, save_filter, index).await;
+            let session_results: Vec<_> = matches
+                .iter()
+                .filter_map(|m| m.session_result.clone())
+                .collect();
+            if !session_results.is_empty() {
+                on_event(PsynetEvent::SessionMatchesObserved(session_results));
+            }
+            let summary = sync_replays(
+                client,
+                &matches,
+                &targets,
+                save_filter,
+                scrim,
+                scrim_base.as_deref(),
+                local_utc_offset_secs,
+                index,
+            )
+            .await;
             if summary.failed.is_empty() {
                 *has_pending_matches = false;
             }

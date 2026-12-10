@@ -1,9 +1,12 @@
 use std::fs;
 use std::path::Path;
 
-use rl_core::{AuthStatus, DeviceLoginPrompt};
+use rl_core::{
+    AuthStatus, DeviceLoginPrompt, PlaylistCategory, SessionMatchResult, classify_playlist,
+};
 use rlru::auth::{AuthManager, EosTokenResponse};
 use rlru::paths::AppPaths;
+use rlru::psynet::MatchEntry;
 use secrecy::ExposeSecret;
 
 use crate::RemoteMatchReplay;
@@ -93,16 +96,14 @@ pub async fn fetch_recent_matches(
     known_documents: Option<&Path>,
 ) -> Result<Vec<RemoteMatchReplay>, PsynetError> {
     let auth = auth_manager().map_err(PsynetError::Other)?;
-    let eos = auth
-        .restore_or_refresh()
-        .await
-        .map_err(|e| {
-            PsynetError::Other(format!(
-                "Epic session refresh failed (try signing in again): {e}"
-            ))
-        })?;
+    let eos = auth.restore_or_refresh().await.map_err(|e| {
+        PsynetError::Other(format!(
+            "Epic session refresh failed (try signing in again): {e}"
+        ))
+    })?;
 
     let account_id = effective_account_id(&eos);
+    let primary_player_id = crate::client::discover_primary_player_id(known_documents);
     let entries = crate::client::fetch_match_history(
         http,
         account_id,
@@ -113,18 +114,81 @@ pub async fn fetch_recent_matches(
 
     Ok(entries
         .into_iter()
-        .map(|entry| RemoteMatchReplay {
-            match_guid: entry.match_info.match_guid,
-            replay_url: entry.replay_url,
-            playlist_id: Some(entry.match_info.playlist as i32),
-            map_name: entry.match_info.map_name,
-            score: (
-                entry.match_info.team0_score as i32,
-                entry.match_info.team1_score as i32,
-            ),
-            timestamp: entry.match_info.record_start_timestamp,
+        .map(|entry| {
+            let session_result =
+                extract_session_result(&entry, account_id, primary_player_id.as_deref());
+            RemoteMatchReplay {
+                match_guid: entry.match_info.match_guid,
+                replay_url: entry.replay_url,
+                playlist_id: Some(entry.match_info.playlist as i32),
+                map_name: entry.match_info.map_name,
+                score: (
+                    entry.match_info.team0_score as i32,
+                    entry.match_info.team1_score as i32,
+                ),
+                timestamp: entry.match_info.record_start_timestamp,
+                session_result,
+            }
         })
         .collect())
+}
+
+fn extract_session_result(
+    entry: &MatchEntry,
+    epic_account_id: &str,
+    primary_player_id: Option<&str>,
+) -> Option<SessionMatchResult> {
+    let playlist_id = entry.match_info.playlist as i32;
+    if classify_playlist(playlist_id) != PlaylistCategory::Competitive {
+        return None;
+    }
+
+    let epic_full = format!("Epic|{epic_account_id}|0");
+    let player = entry
+        .match_info
+        .players
+        .iter()
+        .find(|p| primary_player_id.is_some_and(|id| p.player_id.eq_ignore_ascii_case(id)))
+        .or_else(|| {
+            entry
+                .match_info
+                .players
+                .iter()
+                .find(|p| p.player_id.eq_ignore_ascii_case(&epic_full))
+        })
+        .or_else(|| {
+            entry
+                .match_info
+                .players
+                .iter()
+                .find(|p| !epic_account_id.is_empty() && p.player_id.contains(epic_account_id))
+        })?;
+
+    let t0 = entry.match_info.team0_score;
+    let t1 = entry.match_info.team1_score;
+    if t0 == t1 {
+        return None;
+    }
+    let won = if player.last_team == 0 {
+        t0 > t1
+    } else {
+        t1 > t0
+    };
+
+    let (mmr, prev_mmr) = if player.skills.valid {
+        (Some(player.skills.mmr()), Some(player.skills.prev_mmr()))
+    } else {
+        (None, None)
+    };
+
+    Some(SessionMatchResult {
+        match_guid: entry.match_info.match_guid.clone(),
+        playlist_id,
+        timestamp: entry.match_info.record_start_timestamp,
+        won,
+        mmr,
+        prev_mmr,
+    })
 }
 
 #[cfg(test)]

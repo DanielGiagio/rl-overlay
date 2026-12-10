@@ -7,7 +7,9 @@ use std::time::{Duration, SystemTime};
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
-use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName as ReqHeaderName, HeaderValue, USER_AGENT};
+use reqwest::header::{
+    CONTENT_TYPE, HeaderMap, HeaderName as ReqHeaderName, HeaderValue, USER_AGENT,
+};
 use rlru::psynet::MatchEntry;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -26,8 +28,7 @@ const FALLBACK_GAME_VERSION: &str = "261031.63733.533021";
 const FALLBACK_FEATURE_SET: &str = "PrimeUpdate60_1";
 const FALLBACK_BUILD_SECRET: &str =
     "eba094a6fd9abbdf913dcbadf18ab59682671cdcc7cebc4902b81113273f5fa3";
-const REMOTE_BUILD_PIN_URL: &str =
-    "https://raw.githubusercontent.com/dank/rlapi/master/psynet.go";
+const REMOTE_BUILD_PIN_URL: &str = "https://raw.githubusercontent.com/dank/rlapi/master/psynet.go";
 const REMOTE_PIN_TIMEOUT: Duration = Duration::from_secs(8);
 const WS_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_LOG_CANDIDATES_TO_SCAN: usize = 6;
@@ -330,6 +331,43 @@ fn read_build_from_log_file(path: &Path) -> Option<GameBuildInfo> {
     GameBuildInfo::try_parse_launch_log(&text)
 }
 
+/// Discovers the player's active PsyNet primary ID (e.g., `Steam|76561198...|0` or `Epic|...|0`)
+/// from Rocket League's most recent `Launch*.log` so Steam players linked to Epic can be matched
+/// in PsyNet match history without manual configuration.
+pub fn discover_primary_player_id(known_documents: Option<&Path>) -> Option<String> {
+    let log_files = discover_launch_log_files(known_documents);
+    for path in log_files.iter().take(MAX_LOG_CANDIDATES_TO_SCAN) {
+        let Ok(bytes) = fs::read(path) else {
+            continue;
+        };
+        let text = decode_log_bytes(&bytes);
+        if let Some(id) = parse_primary_player_id(&text) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+pub fn parse_primary_player_id(log_text: &str) -> Option<String> {
+    let mut found = None;
+    for line in log_text.lines() {
+        let Some(rest) = line.split("Primary player ID?").nth(1) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(inner) = rest.strip_prefix('\'') else {
+            continue;
+        };
+        if let Some(end) = inner.find('\'') {
+            let candidate = inner[..end].trim();
+            if candidate.contains('|') && !candidate.starts_with("Unknown|") {
+                found = Some(candidate.to_string());
+            }
+        }
+    }
+    found
+}
+
 fn discover_first_from_logs(log_files: &[PathBuf], cache_path: Option<&Path>) -> DiscoveredBuild {
     let cached = cache_path.and_then(load_cached_build);
 
@@ -544,71 +582,67 @@ pub async fn fetch_match_history(
     let primary = discover_first_from_logs(&log_files, Some(&cache_path));
     let local_player_id = format!("Epic|{account_id}|0");
 
-    let (active_build, auth) = match authenticate_with_build(
-        http,
-        &primary,
-        account_id,
-        access_token,
-        &local_player_id,
-    )
-    .await
-    {
-        Ok(auth) => (primary, auth),
-        Err(first_err) if first_err.is_build_not_found() => {
-            log_build_not_found(&primary);
-            let mut resolved = None;
-            for candidate in collect_retry_candidates(&log_files, Some(&cache_path), &primary.info)
-            {
-                match authenticate_with_build(
-                    http,
-                    &candidate,
-                    account_id,
-                    access_token,
-                    &local_player_id,
-                )
-                .await
+    let (active_build, auth) =
+        match authenticate_with_build(http, &primary, account_id, access_token, &local_player_id)
+            .await
+        {
+            Ok(auth) => (primary, auth),
+            Err(first_err) if first_err.is_build_not_found() => {
+                log_build_not_found(&primary);
+                let mut resolved = None;
+                for candidate in
+                    collect_retry_candidates(&log_files, Some(&cache_path), &primary.info)
                 {
-                    Ok(auth) => {
-                        resolved = Some((candidate, auth));
-                        break;
+                    match authenticate_with_build(
+                        http,
+                        &candidate,
+                        account_id,
+                        access_token,
+                        &local_player_id,
+                    )
+                    .await
+                    {
+                        Ok(auth) => {
+                            resolved = Some((candidate, auth));
+                            break;
+                        }
+                        Err(err) if err.is_build_not_found() => {
+                            log_build_not_found(&candidate);
+                        }
+                        Err(err) => return Err(err),
                     }
-                    Err(err) if err.is_build_not_found() => {
-                        log_build_not_found(&candidate);
-                    }
-                    Err(err) => return Err(err),
                 }
-            }
 
-            // If every local candidate was rejected (e.g. a new RL patch rotated
-            // PsyBuildSecret, which Launch.log redacts), self-heal by fetching the
-            // live build pin once and caching it locally.
-            if resolved.is_none()
-                && let Some(remote) = fetch_remote_build_pin(http).await
-                && build_dedup_key(&remote.info) != build_dedup_key(&primary.info)
-            {
-                match authenticate_with_build(
-                    http,
-                    &remote,
-                    account_id,
-                    access_token,
-                    &local_player_id,
-                )
-                .await
+                // If every local candidate was rejected (e.g. a new RL patch rotated
+                // PsyBuildSecret, which Launch.log redacts), self-heal by fetching the
+                // live build pin once and caching it locally.
+                if resolved.is_none()
+                    && let Some(remote) = fetch_remote_build_pin(http).await
+                    && build_dedup_key(&remote.info) != build_dedup_key(&primary.info)
                 {
-                    Ok(auth) => {
-                        resolved = Some((remote, auth));
+                    match authenticate_with_build(
+                        http,
+                        &remote,
+                        account_id,
+                        access_token,
+                        &local_player_id,
+                    )
+                    .await
+                    {
+                        Ok(auth) => {
+                            resolved = Some((remote, auth));
+                        }
+                        Err(err) if err.is_build_not_found() => {
+                            log_build_not_found(&remote);
+                        }
+                        Err(err) => return Err(err),
                     }
-                    Err(err) if err.is_build_not_found() => {
-                        log_build_not_found(&remote);
-                    }
-                    Err(err) => return Err(err),
                 }
-            }
 
-            resolved.ok_or(first_err)?
-        }
-        Err(err) => return Err(err),
-    };
+                resolved.ok_or(first_err)?
+            }
+            Err(err) => return Err(err),
+        };
 
     save_cached_build(&cache_path, &active_build.info);
 
@@ -826,7 +860,9 @@ async fn query_match_history_ws(
     if let Some(err) = env.error {
         return Err(format!("PsyNet RPC error {}: {}", err.kind, err.message));
     }
-    let raw = env.result.ok_or("GetMatchHistory response missing Result")?;
+    let raw = env
+        .result
+        .ok_or("GetMatchHistory response missing Result")?;
     let parsed: GetMatchHistoryResponse = serde_json::from_str(raw.get())
         .map_err(|e| format!("failed to parse match history: {e}"))?;
     Ok(parsed.matches)
@@ -942,7 +978,8 @@ Log: GPsyonixBuildID 261031.63733.533021
 
     #[test]
     fn skips_partial_launch_log_and_uses_backup_or_cache() {
-        let root = std::env::temp_dir().join(format!("rl_overlay_logs_test_{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("rl_overlay_logs_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
 
@@ -993,5 +1030,17 @@ const (
             Some("eba094a6fd9abbdf913dcbadf18ab59682671cdcc7cebc4902b81113273f5fa3")
         );
         assert_eq!(info.build_id, -242096153);
+    }
+
+    #[test]
+    fn parses_primary_player_id_from_launch_log() {
+        let sample = "\
+[0015.95] AuthPsyNetVerbose: Primary player ID? 'Unknown|0|0'
+[0018.37] AuthPsyNetCritical: Primary player ID? 'Steam|76561198196378737|0' Logging In PlayerID '76561198196378737'
+";
+        assert_eq!(
+            parse_primary_player_id(sample).as_deref(),
+            Some("Steam|76561198196378737|0")
+        );
     }
 }

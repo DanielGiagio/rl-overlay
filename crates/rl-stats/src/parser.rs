@@ -71,11 +71,7 @@ pub fn parse_frame(frame: &[u8]) -> Option<StatsEvent> {
     let event_name = root.get("Event")?.as_str()?;
 
     match event_name {
-        "UpdateState"
-        | "MatchCreated"
-        | "MatchInitialized"
-        | "MatchEnded"
-        | "MatchDestroyed"
+        "UpdateState" | "MatchCreated" | "MatchInitialized" | "MatchEnded" | "MatchDestroyed"
         | "ReplayCreated" => {}
         _ => return None,
     }
