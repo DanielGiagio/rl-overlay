@@ -351,7 +351,7 @@ export default async function HomePage() {
                       Link your Epic account once
                     </h3>
                     <p className="mt-1 text-sm text-slate-400">
-                      Run <code className="font-mono-code text-sky-300">Deenohs-RL-Overlay.exe</code>,
+                      Run <code className="font-mono-code text-sky-300">deenohs-overlay.exe</code>,
                       click the system tray icon (or press <code className="font-mono-code text-sky-300">F2</code> in-game),
                       and complete the browser device-code sign-in. Your EOS
                       refresh session persists across restarts.
@@ -383,7 +383,7 @@ export default async function HomePage() {
                 <pre className="mt-2 overflow-x-auto font-mono-code text-xs leading-relaxed text-sky-300">
 {`git clone ${GITHUB_REPO_URL}.git
 cd rl-overlay
-cargo build --release -p rl-app`}
+cargo build --release -p deenohs-overlay`}
                 </pre>
               </div>
             </div>

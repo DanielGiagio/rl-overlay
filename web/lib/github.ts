@@ -59,7 +59,7 @@ export async function fetchLatestRelease(): Promise<ReleaseInfo> {
     version: "v1.0.0",
     downloadUrl: GITHUB_RELEASES_URL,
     releaseUrl: GITHUB_RELEASES_URL,
-    assetName: "Deenohs-RL-Overlay.exe",
+    assetName: "deenohs-overlay.exe",
     sizeLabel: null,
     downloadCount: null,
     publishedDate: null,

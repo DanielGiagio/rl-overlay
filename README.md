@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="crates/rl-app/assets/icon.png" alt="Deenoh's RL Overlay Logo" width="112" height="112" />
+  <img src="crates/deenohs-overlay/assets/icon.png" alt="Deenoh's RL Overlay Logo" width="112" height="112" />
 
   <h1>Deenoh's RL Overlay</h1>
 
@@ -69,7 +69,7 @@ flowchart LR
         PARSER["rl-stats<br/>JsonStreamSplitter<br/>Team & Match Lifecycle"]
         CORE["rl-core<br/>Shared State, Filters<br/>SessionTracker & Settings"]
         PSYNET["rl-psynet<br/>Epic EOS Auth + PsyNet RPC/WSS<br/>Atomic Replay Writer"]
-        UI["rl-app<br/>eframe 0.37 / egui HUD<br/>Event-Driven Repaint"]
+        UI["deenohs-overlay<br/>eframe 0.37 / egui HUD<br/>Event-Driven Repaint"]
     end
 
     subgraph REMOTE["External Services & Disk"]
@@ -99,7 +99,7 @@ flowchart LR
 sequenceDiagram
     participant RL as Rocket League
     participant Stats as rl-stats (TCP)
-    participant App as rl-app (HUD & State)
+    participant App as deenohs-overlay (HUD & State)
     participant Worker as rl-psynet (Worker)
     participant PsyNet as PsyNet (HTTPS + WSS)
     participant Disk as DemosEpic / Scrims
@@ -140,7 +140,7 @@ The project is organized as a modular 5-crate Rust workspace with strict depende
 | [`crates/rl-win32`](crates/rl-win32/src/lib.rs) | Out-of-context `SetWinEventHook` window tracking, global hotkey registration with rollback, native tray icon, `WS_EX_LAYERED` click-through, single-instance mutex, and `ShellExecuteW` launchers. | `windows 0.62`, `rl-core` |
 | [`crates/rl-stats`](crates/rl-stats/src/lib.rs) | Localhost TCP client for Rocket League's `TAStatsAPI`, streaming JSON frame splitter, local player team detection, and `TAStatsAPI.ini` auto-configurator. | `tokio`, `serde_json`, `rl-core` |
 | [`crates/rl-psynet`](crates/rl-psynet/src/lib.rs) | Epic EOS device-code authentication, self-healing PsyNet HTTPS/WebSocket RPC client, `Launch*.log` build discovery, replay downloader, and atomic `.replay` + Scrim writer. | `reqwest` (rustls), `tokio-tungstenite`, `hmac`, `sha2`, `rlru` |
-| [`crates/rl-app`](crates/rl-app/src/main.rs) | Native `eframe 0.37` / `egui` overlay shell, modular `OverlayWidget` trait, Midnight Slate theme, standalone tray window mode, and Tokio async bridge. | `eframe`, `egui`, `tokio`, internal crates |
+| [`crates/deenohs-overlay`](crates/deenohs-overlay/src/main.rs) | Native `eframe 0.37` / `egui` overlay shell, modular `OverlayWidget` trait, Midnight Slate theme, standalone tray window mode, and Tokio async bridge. | `eframe`, `egui`, `tokio`, internal crates |
 
 ### Key Technical Details
 
@@ -180,7 +180,7 @@ The project is organized as a modular 5-crate Rust workspace with strict depende
 >
 > *To capture your own preview without launching Rocket League, run the built-in Dev Mock simulator:*
 > ```powershell
-> cargo run -p rl-app -- --mock
+> cargo run -p deenohs-overlay -- --mock
 > ```
 
 ---
@@ -188,7 +188,7 @@ The project is organized as a modular 5-crate Rust workspace with strict depende
 ## Getting Started
 
 ### Option 1: Download Pre-Built Release (Windows 10/11)
-Download the latest `rl-app.exe` from the [Releases](https://github.com/DanielGiagio/rl-overlay/releases) page and run it — no installer or runtime required.
+Download the latest `deenohs-overlay.exe` from the [Releases](https://github.com/DanielGiagio/rl-overlay/releases) page and run it — no installer or runtime required.
 
 ### Option 2: Build from Source
 
@@ -204,13 +204,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
 # Build optimized standalone executable (no console window)
-cargo build --release -p rl-app
+cargo build --release -p deenohs-overlay
 ```
 
-The standalone executable is output at `target\release\rl-app.exe`.
+The standalone executable is output at `target\release\deenohs-overlay.exe`.
 
 ### First-Time Setup (2 Steps)
-1. Launch `rl-app.exe` (it lives quietly in your Windows system tray) and click the tray icon — or press **`F2`** inside Rocket League — to open the Controls menu.
+1. Launch `deenohs-overlay.exe` (it lives quietly in your Windows system tray) and click the tray icon — or press **`F2`** inside Rocket League — to open the Controls menu.
 2. Follow the **Quick Setup** card on the Dashboard:
    - **Step 1:** Click **Sign in with Epic** (one-time browser device code login; stays signed in across restarts).
    - **Step 2:** Click **Enable Auto-Setup** to write `TAStatsAPI.ini` automatically, then restart Rocket League once.

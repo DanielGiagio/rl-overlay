@@ -5,7 +5,7 @@ members = [
     "crates/rl-win32",
     "crates/rl-stats",
     "crates/rl-psynet",
-    "crates/rl-app",
+    "crates/deenohs-overlay",
 ]
 
 [workspace.dependencies]

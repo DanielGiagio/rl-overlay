@@ -5,7 +5,7 @@
 - `crates/rl-win32`: Win32 HWND tracking (`SetWinEventHook`), `F2` `RegisterHotKey`, click-through toggling.
 - `crates/rl-stats`: Localhost TCP client for Rocket League Stats API + `TAStatsAPI.ini` configurator.
 - `crates/rl-psynet`: Epic Device Auth (`rlru::auth`), self-healing PsyNet client (`Launch.log` build discovery), atomic `.replay` writer.
-- `crates/rl-app`: `eframe 0.37` / `egui` overlay shell, `OverlayWidget` trait, Tokio runtime bridge.
+- `crates/deenohs-overlay`: `eframe 0.37` / `egui` overlay shell, `OverlayWidget` trait, Tokio runtime bridge.
 
 ## Non-Negotiable Invariants
 1. **EAC Safety:** NEVER inject DLLs, hook DirectX, call `OpenProcess` on `RocketLeague.exe`, read game memory, or use synthetic input (`SendInput`).

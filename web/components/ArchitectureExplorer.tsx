@@ -70,8 +70,8 @@ const CRATES: CrateSpec[] = [
     path: "crates/rl-psynet/src/client.rs",
   },
   {
-    id: "rl-app",
-    name: "rl-app",
+    id: "deenohs-overlay",
+    name: "deenohs-overlay",
     role: "Native Overlay Shell",
     deps: "eframe 0.37, egui, tokio",
     summary:
@@ -81,7 +81,7 @@ const CRATES: CrateSpec[] = [
       "1px height subtraction prevents DWM fullscreen promotion on borderless monitors",
       "Dual UX: in-game F2 overlay (no focus steal) + normal-Z-order draggable tray window",
     ],
-    path: "crates/rl-app/src/main.rs",
+    path: "crates/deenohs-overlay/src/main.rs",
   },
 ];
 

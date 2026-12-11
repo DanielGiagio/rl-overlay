@@ -732,7 +732,7 @@ pub fn primary_logical_screen_size() -> Option<(f32, f32)> {
     }
 }
 
-/// Process-lifetime guard backed by a named Windows mutex so launching `rl-app.exe` twice
+/// Process-lifetime guard backed by a named Windows mutex so launching `deenohs-overlay.exe` twice
 /// cannot create duplicate tray icons or race on settings/replay files.
 pub struct SingleInstanceGuard {
     handle: HANDLE,

@@ -1,5 +1,5 @@
 [package]
-name = "rl-app"
+name = "deenohs-overlay"
 version = "0.1.0"
 edition = "2024"
 description = "EAC-safe Rocket League overlay and automatic replay saver"

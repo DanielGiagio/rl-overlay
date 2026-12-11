@@ -1,7 +1,7 @@
 ---
 name: release-check
 description: >-
-  Runs formatting, linting, unit tests, and a release build of rl-app to verify
+  Runs formatting, linting, unit tests, and a release build of deenohs-overlay to verify
   the workspace is ready for release. Use this skill when the user asks for a
   release check, pre-release verification, or full CI-style validation.
 ---
@@ -30,13 +30,13 @@ Run each command in order from the workspace root and confirm every step exits w
    cargo test --workspace
    ```
 
-4. **Release build (`rl-app`)**
+4. **Release build (`deenohs-overlay`)**
    ```powershell
-   cargo build --release -p rl-app
+   cargo build --release -p deenohs-overlay
    ```
 
 ## Validation
 
 - Confirm all four commands exited with status `0` and zero warnings.
-- Verify `target/release/rl-app.exe` exists after the release build completes.
+- Verify `target/release/deenohs-overlay.exe` exists after the release build completes.
 - Summarize the pass/fail result of each step concisely; if any step fails, include the relevant compiler, clippy, or test diagnostic.

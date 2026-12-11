@@ -419,7 +419,7 @@ impl OverlayApp {
             show_session_hud_at_zero: self.show_session_hud_at_zero,
         };
         if let Err(err) = snapshot.save(&self.settings_path) {
-            eprintln!("[rl-app] failed to save settings: {err}");
+            eprintln!("[deenohs-overlay] failed to save settings: {err}");
         }
     }
 
