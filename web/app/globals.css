@@ -1,0 +1,76 @@
+@import "tailwindcss";
+
+:root {
+  --bg-page: #090d14;
+  --bg-shell: #10151f;
+  --bg-sidebar: #0c111a;
+  --bg-card: #171e2c;
+  --bg-input: #0d121c;
+  --border-subtle: #263248;
+  --sky: #38bdf8;
+  --emerald: #34d399;
+  --amber: #f59e0b;
+  --coral: #f87171;
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --text-muted: #64748b;
+}
+
+html {
+  scroll-behavior: smooth;
+  background-color: var(--bg-page);
+  color: var(--text-primary);
+}
+
+body {
+  font-family: var(--font-inter), system-ui, -apple-system, sans-serif;
+  background-color: var(--bg-page);
+  color: var(--text-primary);
+  overflow-x: hidden;
+}
+
+.font-mono-code {
+  font-family: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, monospace;
+}
+
+.bg-grid-pattern {
+  background-image:
+    linear-gradient(to right, rgba(56, 189, 248, 0.04) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(56, 189, 248, 0.04) 1px, transparent 1px);
+  background-size: 44px 44px;
+}
+
+.bg-stadium-glow {
+  background:
+    radial-gradient(ellipse 60% 45% at 50% 0%, rgba(56, 189, 248, 0.16), transparent 70%),
+    radial-gradient(ellipse 40% 35% at 85% 25%, rgba(52, 211, 153, 0.08), transparent 70%);
+}
+
+input[type="range"].rl-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 5px;
+  border-radius: 9999px;
+  background: #263248;
+  outline: none;
+}
+
+input[type="range"].rl-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #38bdf8;
+  border: 2px solid #0c111a;
+  cursor: pointer;
+}
+
+input[type="range"].rl-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #38bdf8;
+  border: 2px solid #0c111a;
+  cursor: pointer;
+}

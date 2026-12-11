@@ -2,3 +2,9 @@
 **/*.rs.bk
 *.pdb
 *.part
+/dist
+web/node_modules
+web/.next
+web/out
+web/.vercel
+web/.env*.local
