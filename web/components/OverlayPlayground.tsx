@@ -177,6 +177,19 @@ export default function OverlayPlayground({
       {/* Stage mode switcher */}
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div className="inline-flex rounded-xl border border-[#263248] bg-[#10151F] p-1">
+          {demoVideoUrl ? (
+            <button
+              type="button"
+              onClick={() => setStageTab("video")}
+              className={`cursor-pointer rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                stageTab === "video"
+                  ? "bg-sky-400/15 text-sky-300 ring-1 ring-sky-400/50"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              In-Game Video Demo
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={() => setStageTab("interactive")}
@@ -188,17 +201,19 @@ export default function OverlayPlayground({
           >
             Interactive HUD Sandbox
           </button>
-          <button
-            type="button"
-            onClick={() => setStageTab("video")}
-            className={`cursor-pointer rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
-              stageTab === "video"
-                ? "bg-sky-400/15 text-sky-300 ring-1 ring-sky-400/50"
-                : "text-slate-400 hover:text-slate-200"
-            }`}
-          >
-            {demoVideoUrl ? "In-Game Video Demo" : "Gameplay Demo Slot"}
-          </button>
+          {!demoVideoUrl ? (
+            <button
+              type="button"
+              onClick={() => setStageTab("video")}
+              className={`cursor-pointer rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                stageTab === "video"
+                  ? "bg-sky-400/15 text-sky-300 ring-1 ring-sky-400/50"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              Gameplay Demo Slot
+            </button>
+          ) : null}
         </div>
 
         {stageTab === "interactive" ? (
@@ -214,7 +229,18 @@ export default function OverlayPlayground({
               {menuOpen ? "Close F2 Menu" : "Open F2 Menu"}
             </button>
           </div>
-        ) : null}
+        ) : (
+          <div className="flex items-center gap-2 text-xs text-slate-400">
+            <span className="hidden sm:inline">Want to test the HUD controls?</span>
+            <button
+              type="button"
+              onClick={() => setStageTab("interactive")}
+              className="cursor-pointer rounded-lg border border-sky-400/40 bg-sky-400/10 px-3 py-1.5 font-semibold text-sky-300 transition hover:bg-sky-400/20"
+            >
+              Try Interactive Sandbox →
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Main 16:9 Showcase Frame */}
@@ -223,11 +249,13 @@ export default function OverlayPlayground({
           {demoVideoUrl ? (
             <video
               src={demoVideoUrl}
+              aria-label="Deenoh's RL Overlay in-game demo"
               controls
               autoPlay
               loop
               muted
               playsInline
+              preload="auto"
               className="h-full w-full object-cover"
             />
           ) : (

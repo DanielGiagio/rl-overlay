@@ -23,6 +23,9 @@
     <a href="#getting-started">Getting Started</a> •
     <a href="#security--eac-safety">Security & EAC Safety</a>
   </p>
+
+  <br />
+  <img src="docs/demo.webp" alt="Deenoh's RL Overlay in-game demo" width="100%" />
 </div>
 
 ---
@@ -177,7 +180,7 @@ The project is organized as a modular 5-crate Rust workspace with strict depende
 
 ## Demo & Visuals
 
-- **Interactive Browser Sandbox & Download Page:** [deenohs-rl-overlay.vercel.app](https://deenohs-rl-overlay.vercel.app) — press `F2` right in the browser to test HUD corner anchoring, opacity/scale sliders, Session W–L mode filtering, and match simulations.
+- **Full-Resolution 1080p Looping Video & Interactive Browser Sandbox:** [deenohs-rl-overlay.vercel.app](https://deenohs-rl-overlay.vercel.app) — watch the full-HD looping clip or press `F2` right in the browser to test HUD corner anchoring, opacity/scale sliders, Session W–L mode filtering, and match simulations.
 - **Local Dev Simulator:** To preview the native Rust overlay locally without launching Rocket League:
   ```powershell
   cargo run -p deenohs-overlay -- --mock
@@ -188,7 +191,7 @@ The project is organized as a modular 5-crate Rust workspace with strict depende
 ## Getting Started
 
 ### Option 1: Download Pre-Built Release (Windows 10/11)
-Download the latest `deenohs-overlay.exe` from the [Releases](https://github.com/DanielGiagio/rl-overlay/releases) page and run it — no installer or runtime required.
+Download the latest **`Deenohs_Overlay.exe`** from the [Releases](https://github.com/DanielGiagio/rl-overlay/releases) page (or from [deenohs-rl-overlay.vercel.app](https://deenohs-rl-overlay.vercel.app)) and run it — no installer or runtime required.
 
 ### Option 2: Build from Source
 
@@ -210,7 +213,7 @@ cargo build --release -p deenohs-overlay
 The standalone executable is output at `target\release\deenohs-overlay.exe`.
 
 ### First-Time Setup (2 Steps)
-1. Launch `deenohs-overlay.exe` (it lives quietly in your Windows system tray) and click the tray icon — or press **`F2`** inside Rocket League — to open the Controls menu.
+1. Launch `Deenohs_Overlay.exe` (it lives quietly in your Windows system tray) and click the tray icon — or press **`F2`** inside Rocket League — to open the Controls menu.
 2. Follow the **Quick Setup** card on the Dashboard:
    - **Step 1:** Click **Sign in with Epic** (one-time browser device code login; stays signed in across restarts).
    - **Step 2:** Click **Enable Auto-Setup** to write `TAStatsAPI.ini` automatically, then restart Rocket League once.

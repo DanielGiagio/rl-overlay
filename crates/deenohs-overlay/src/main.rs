@@ -303,6 +303,7 @@ struct OverlayApp {
     save_filter: AutoSaveFilter,
     session_filter: SessionFilter,
     active_match: Option<ActiveMatch>,
+    ended_match_guids: HashSet<String>,
     locally_saved_guids: HashSet<String>,
     pending_replays: Vec<PendingReplay>,
     recent_replays: Vec<SyncedReplayRecord>,
@@ -370,6 +371,7 @@ impl OverlayApp {
             save_filter: initial_settings.save_filter,
             session_filter: initial_settings.session_filter,
             active_match: None,
+            ended_match_guids: HashSet::new(),
             locally_saved_guids: HashSet::new(),
             pending_replays: Vec::new(),
             recent_replays: Vec::new(),
@@ -675,7 +677,11 @@ impl OverlayApp {
             StatsEvent::Disconnected => {
                 self.stats_connected = false;
                 if let Some(active) = self.active_match.take() {
-                    if active.saw_live_gameplay {
+                    let already_ended = !active.guid.is_empty()
+                        && self
+                            .ended_match_guids
+                            .contains(&normalize_guid(&active.guid));
+                    if active.saw_live_gameplay && !already_ended {
                         self.record_local_session_result(&active, false);
                     }
                     self.try_queue_match(active, SaveTriggerReason::GameClosedMidMatch);
@@ -684,10 +690,27 @@ impl OverlayApp {
             }
             StatsEvent::MatchCreated { match_guid } => {
                 self.stats_connected = true;
+                if !match_guid.is_empty()
+                    && self
+                        .ended_match_guids
+                        .contains(&normalize_guid(&match_guid))
+                {
+                    return;
+                }
                 self.active_match = Some(ActiveMatch::new(match_guid));
             }
             StatsEvent::MatchStateUpdated(snap) => {
                 self.stats_connected = true;
+                // Ignore trailing 1 Hz post-match UpdateState packets from the celebration/scoreboard
+                // screen so an already-ended match is never resurrected and later marked as a loss
+                // when MatchDestroyed fires on returning to the main menu.
+                if !snap.match_guid.is_empty()
+                    && self
+                        .ended_match_guids
+                        .contains(&normalize_guid(&snap.match_guid))
+                {
+                    return;
+                }
                 if self.active_match.is_none() && !snap.match_guid.is_empty() {
                     self.active_match = Some(ActiveMatch::new(snap.match_guid.clone()));
                 }
@@ -732,11 +755,17 @@ impl OverlayApp {
                 match_guid,
                 winner_team,
             } => {
+                if !match_guid.is_empty() {
+                    self.ended_match_guids.insert(normalize_guid(&match_guid));
+                }
                 let Some(mut active) = self.active_match.take() else {
                     return;
                 };
                 if !match_guid.is_empty() {
                     active.guid = match_guid;
+                }
+                if !active.guid.is_empty() {
+                    self.ended_match_guids.insert(normalize_guid(&active.guid));
                 }
                 if winner_team == -1 && active.score == (0, 0) && self.save_filter.skip_no_contest {
                     self.show_toast(
@@ -771,10 +800,13 @@ impl OverlayApp {
                     if !match_guid.is_empty() {
                         active.guid = match_guid;
                     }
+                    let already_ended = !active.guid.is_empty()
+                        && self
+                            .ended_match_guids
+                            .contains(&normalize_guid(&active.guid));
                     // Forfeit + immediate leave or abandon fires MatchDestroyed without MatchEnded.
-                    // Record a loss immediately; if PsyNet later syncs a different authoritative
-                    // outcome for this match_guid, SessionTracker overwrites it cleanly.
-                    if active.saw_live_gameplay {
+                    // Only record an early-leave loss if MatchEnded was never seen for this match.
+                    if active.saw_live_gameplay && !already_ended {
                         self.record_local_session_result(&active, false);
                     }
                     self.try_queue_match(active, SaveTriggerReason::LeftEarly);

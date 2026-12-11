@@ -351,7 +351,7 @@ export default async function HomePage() {
                       Link your Epic account once
                     </h3>
                     <p className="mt-1 text-sm text-slate-400">
-                      Run <code className="font-mono-code text-sky-300">deenohs-overlay.exe</code>,
+                      Run <code className="font-mono-code text-sky-300">Deenohs_Overlay.exe</code>,
                       click the system tray icon (or press <code className="font-mono-code text-sky-300">F2</code> in-game),
                       and complete the browser device-code sign-in. Your EOS
                       refresh session persists across restarts.
