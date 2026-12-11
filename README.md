@@ -16,6 +16,7 @@
   </p>
 
   <p>
+    <a href="https://deenohs-rl-overlay.vercel.app"><strong>Live Showcase & Download</strong></a> •
     <a href="#key-features">Features</a> •
     <a href="#how-it-works">How It Works</a> •
     <a href="#backend--systems-engineering">Backend Architecture</a> •
@@ -176,12 +177,11 @@ The project is organized as a modular 5-crate Rust workspace with strict depende
 
 ## Demo & Visuals
 
-> **Coming soon:** Live in-game demo GIFs and screenshots of the HUD pills, `F2` Midnight Slate Controls menu, and standalone multi-monitor tray mode.
->
-> *To capture your own preview without launching Rocket League, run the built-in Dev Mock simulator:*
-> ```powershell
-> cargo run -p deenohs-overlay -- --mock
-> ```
+- **Interactive Browser Sandbox & Download Page:** [deenohs-rl-overlay.vercel.app](https://deenohs-rl-overlay.vercel.app) — press `F2` right in the browser to test HUD corner anchoring, opacity/scale sliders, Session W–L mode filtering, and match simulations.
+- **Local Dev Simulator:** To preview the native Rust overlay locally without launching Rocket League:
+  ```powershell
+  cargo run -p deenohs-overlay -- --mock
+  ```
 
 ---
 
